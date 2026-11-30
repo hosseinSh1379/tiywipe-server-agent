@@ -1,0 +1,7 @@
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+23 22 0:21 / /proc rw,nosuid shared:2 - proc proc rw
+24 22 259:1 / /boot rw,relatime shared:3 - vfat /dev/nvme0n1p1 rw
+25 22 0:30 / /tmp rw,nosuid shared:4 - tmpfs tmpfs rw
+26 22 259:3 / /mnt/my\040data ro,relatime shared:5 - xfs /dev/sdb1 ro
+27 22 7:1 / /snap/core/1 ro shared:6 - squashfs /dev/loop1 ro
+28 22 259:2 /var/lib/docker /var/lib/docker rw shared:1 - ext4 /dev/nvme0n1p2 rw

@@ -1,0 +1,29 @@
+[Unit]
+Description=TidyWipe cleanup helper (predefined scan and cleanup operations requested through the local API)
+ConditionPathExists=/etc/tidywipe-agent/config.yaml
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tidywipe helper run --config /etc/tidywipe-agent/config.yaml
+TimeoutStartSec=1200
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=256M
+
+# Hardening: no network, and the only writable locations are the approved scopes, the helper's directory and the
+# agent's state directory (audit history).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/tidywipe-agent /var/lib/tidywipe-helper
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_LEASE

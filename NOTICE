@@ -1,0 +1,9 @@
+TidyWipe Server Agent
+Copyright 2025-2026 The TidyWipe authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes third-party software; see docs/DEPENDENCIES.md for the full inventory:
+  - golang.org/x/sys (BSD-3-Clause), Copyright 2009 The Go Authors.
+  - gopkg.in/yaml.v3 (MIT and Apache-2.0), Copyright (c) 2006-2011 Kirill Simonov, Copyright 2011-2016 Canonical Ltd.
+  - The Go standard library and runtime (BSD-3-Clause), Copyright The Go Authors.

@@ -1,0 +1,50 @@
+[Unit]
+Description=TidyWipe server agent (local monitoring and optional local API; no outbound connections, no deletion)
+After=network.target
+
+[Service]
+Type=simple
+User=tidywipe-agent
+Group=tidywipe-agent
+ExecStart=/usr/local/bin/tidywipe agent run --config /etc/tidywipe-agent/config.yaml
+Restart=on-failure
+RestartSec=30
+StateDirectory=tidywipe-agent
+StateDirectoryMode=0700
+
+# Hardening: the service only reads system information and writes its own state directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# The helper's request spool (only if the remote cleanup helper is installed; the directory's mode 0730
+# root:tidywipe-agent lets the agent create requests but not read or replace anything there).
+ReadWritePaths=/var/lib/tidywipe-agent -/var/lib/tidywipe-helper/requests
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Loopback only: no outbound connections, and the local API is reachable only through an SSH port forward.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# Resource limits.
+MemoryMax=128M
+CPUQuota=20%
+TasksMax=32
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

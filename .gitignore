@@ -1,0 +1,7 @@
+/dist/
+/tidywipe
+*.test
+/coverage.out
+*.out
+.idea/
+.vscode/

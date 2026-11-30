@@ -1,0 +1,89 @@
+# TidyWipe server agent configuration.
+#
+# Safe by default: the agent monitors and scans. Nothing is deleted unless you run `tidywipe cleanup --safe`
+# (or `--interactive`) yourself, or you explicitly opt in to automatic cleanup below AND install the cleanup timer
+# with `sudo tidywipe agent install --enable-auto-cleanup`.
+#
+# Validate after editing:  tidywipe config validate
+# Unknown keys are errors, so a typo cannot silently leave a setting at an unexpected value.
+
+agent:
+  enabled: true
+  name: ""                          # a label for this server; empty = hostname
+  monitoring_interval_seconds: 60   # 10–3600
+  scan_interval_hours: 24           # read-only cleanup scan by the service
+  metric_history_size: 1440         # local samples kept (1440 × 60 s = 24 h)
+  log_level: info                   # debug, info, warn, error
+
+local_api:                          # optional HTTPS API for your TidyWipe desktop (no outbound connections, ever)
+  enabled: false                    # opt-in; pair a desktop with `sudo tidywipe clients add`
+  listen: 127.0.0.1:7443            # loopback; the desktop connects through an SSH port forward
+  clients_file: /etc/tidywipe-agent/api-clients.json   # paired desktops (certificate fingerprints, root-owned)
+  allow_non_loopback: false         # true only if you deliberately expose it on another interface; no firewall changes
+
+disk:
+  warning_percent: 80
+  critical_percent: 90
+  inode_warning_percent: 80
+  inode_critical_percent: 90
+
+memory:
+  warning_percent: 90
+  critical_percent: 97
+
+services:
+  watch: []                         # e.g. [nginx.service, postgresql.service]
+
+cleanup:
+  enabled: true                     # allow manual `tidywipe cleanup --safe/--interactive`
+  dry_run_by_default: true          # `tidywipe cleanup` without a mode only reports
+  automatic: false                  # opt-in: the cleanup timer deletes SAFE_TO_CLEAN items ...
+  automatic_categories: []          # ... of these categories only, e.g. [logs, temporary_files]
+  max_duration_seconds: 600
+  max_deletions_per_run: 5000
+  protected_paths: []               # extra paths that are never touched (always protected: /etc, /home, /usr, ...)
+
+  logs:                             # rotated logs only (app.log.1, app.log.2.gz, syslog-20250101); active logs never
+    enabled: true
+    directories: [/var/log]
+    retention_days: 30
+
+  temporary_files:                  # no directory is approved by default; list them explicitly
+    enabled: true
+    directories: []                 # e.g. [/var/tmp/myapp]
+    minimum_age_days: 7
+
+  journal:                          # through journalctl --vacuum-time/--vacuum-size
+    enabled: true
+    retention_days: 30
+    max_size_mb: 500
+
+  package_cache:                    # through apt-get clean / dnf clean packages
+    enabled: true
+
+  diagnostics:                      # crash reports and core dumps
+    enabled: true
+    directories: [/var/crash, /var/lib/systemd/coredump]
+    retention_days: 30
+
+  application_caches:
+    enabled: false
+    directories: []
+    minimum_age_days: 14
+
+  docker_logs:                      # analysis only: large container logs are reported, never deleted
+    enabled: true
+    root: /var/lib/docker/containers
+    warn_size_mb: 100
+
+analysis:
+  max_scan_entries: 200000          # upper bound on filesystem entries per scan
+  max_depth: 8
+  large_file_mb: 500
+  large_file_scopes: [/var/log, /tmp, /var/tmp]
+
+remote_cleanup:                     # scans and cleanups requested by a paired desktop through the local API
+  enabled: false                    # opt-in; also needs local_api and `sudo tidywipe agent install --enable-remote-cleanup`
+  allowed_categories: []            # the only categories that may ever be cleaned remotely, e.g. [logs, diagnostics];
+                                    # empty with enabled: true = scan-only (remote scan and preview, nothing deleted)
+  max_scan_age_minutes: 30          # a cleanup must follow a scan that is at most this old

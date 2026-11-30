@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the TidyWipe remote cleanup helper when the agent queues a request
+
+[Path]
+DirectoryNotEmpty=/var/lib/tidywipe-helper/requests
+Unit=tidywipe-helper.service
+
+[Install]
+WantedBy=paths.target

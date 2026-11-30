@@ -1,0 +1,50 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the archive reproducibly, runs the tests, and publishes a GitHub release with the
+# archive, its .sha256 and the SHA256SUMS of the binaries inside it.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # create the release and upload its files
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: stable   # release binaries get the latest standard-library security fixes
+      - name: Tests
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          go test -race -count=1 ./...
+      - name: Build
+        id: build
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          packaging/build-release.sh "$version"
+          cp "dist/$version/SHA256SUMS" "dist/SHA256SUMS-binaries-$version"
+          cd dist && sha256sum -c "tidywipe-agent-$version-linux.tar.gz.sha256"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the version embedded in the binary
+        run: |
+          v=$("dist/${{ steps.build.outputs.version }}/tidywipe-linux-amd64" version)
+          echo "$v"
+          case "$v" in "tidywipe ${{ steps.build.outputs.version }} "*) ;; *) echo "version mismatch"; exit 1 ;; esac
+      - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
+        with:
+          name: TidyWipe Server Agent ${{ steps.build.outputs.version }}
+          body_path: dist/${{ steps.build.outputs.version }}/RELEASE-NOTES.md
+          files: |
+            dist/tidywipe-agent-${{ steps.build.outputs.version }}-linux.tar.gz
+            dist/tidywipe-agent-${{ steps.build.outputs.version }}-linux.tar.gz.sha256
+            dist/SHA256SUMS-binaries-${{ steps.build.outputs.version }}
+          fail_on_unmatched_files: true

@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (Go ${{ matrix.go }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.25.x", "stable"]   # the minimum in go.mod, and the current release
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: ${{ matrix.go }}
+      - name: go mod verify
+        run: go mod verify
+      - name: go mod tidy is clean
+        run: go mod tidy -diff
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: go vet
+        run: go vet ./...
+      - name: Tests (unit, integration in temp dirs, network isolation)
+        run: go test -count=1 ./...
+      - name: Race detector
+        run: go test -race -count=1 ./...
+      - name: Build linux/amd64 and linux/arm64
+        run: |
+          CGO_ENABLED=0 GOARCH=amd64 go build -trimpath -o /tmp/tidywipe-amd64 ./cmd/tidywipe
+          CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -o /tmp/tidywipe-arm64 ./cmd/tidywipe
+          /tmp/tidywipe-amd64 version
+      - name: examples/ matches the binary
+        run: make check-examples
+
+  analysis:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # gitleaks scans the full history
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: stable
+      - name: Install analysis tools (pinned)
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go install github.com/zricethezav/gitleaks/v8@v8.24.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: staticcheck
+        run: staticcheck ./...
+      - name: govulncheck
+        run: govulncheck ./...
+      - name: gitleaks (secrets in history)
+        run: gitleaks git . --no-banner --redact
+      - name: shellcheck (installer scripts)
+        run: shellcheck packaging/*.sh
+
+  install:
+    name: install in a container (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:24.04", "almalinux:9"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: stable
+      - name: Build the release archive
+        run: packaging/build-release.sh 0.0.0-ci
+      - name: Install into a scratch root and run read-only commands
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" sh -euxc '
+            cp -r /dist/0.0.0-ci /tmp/a && cd /tmp/a
+            sha256sum -c SHA256SUMS
+            mkdir /tmp/root && TIDYWIPE_ROOT=/tmp/root ./install.sh --dry-run
+            ./tidywipe-linux-amd64 version
+            ./tidywipe-linux-amd64 config validate --config config.example.yaml
+            ./tidywipe-linux-amd64 status --config config.example.yaml || [ $? -le 2 ]
+            ./tidywipe-linux-amd64 scan --config config.example.yaml >/dev/null || [ $? -le 2 ]
+            ./tidywipe-linux-amd64 cleanup --config config.example.yaml >/dev/null || [ $? -le 2 ]
+          '
