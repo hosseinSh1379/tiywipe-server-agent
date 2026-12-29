@@ -65,7 +65,32 @@ func NormalizeFingerprint(s string) (string, error) {
 
 // LoadOrCreateIdentity returns the server certificate from dir, generating an ECDSA P-256 key and a self-signed
 // certificate (10 years, CN tidywipe-agent, SAN 127.0.0.1/::1/localhost) on first use. Files are 0600.
+//
+// The agent service and `sudo tidywipe api fingerprint` can both get here on a fresh installation at the same moment.
+// The pair is written under temporary names and linked into place key first; whoever links the key first wins, and
+// everyone else waits for the winner's pair, so they all return the same identity.
 func LoadOrCreateIdentity(dir string, now time.Time) (tls.Certificate, error) {
+	deadline := time.Now().Add(identityWait)
+	for {
+		c, err := loadOrCreateOnce(dir, now)
+		if !errors.Is(err, errIdentityBusy) {
+			return c, err
+		}
+		if time.Now().After(deadline) {
+			return tls.Certificate{}, fmt.Errorf("local API identity in %s is incomplete (a key without its certificate, or the reverse); "+
+				"if no other tidywipe process is starting, remove %s and %s to generate a new one", dir, serverKeyFile, serverCertFile)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// identityWait is how long a process waits for another one's identity to appear.
+var identityWait = 5 * time.Second
+
+// errIdentityBusy: another process is creating the identity right now (or a previous creation was interrupted).
+var errIdentityBusy = errors.New("local API identity is being created")
+
+func loadOrCreateOnce(dir string, now time.Time) (tls.Certificate, error) {
 	keyPath, certPath := filepath.Join(dir, serverKeyFile), filepath.Join(dir, serverCertFile)
 	keyPEM, kerr := readPrivate(keyPath)
 	certPEM, cerr := readPrivate(certPath)
@@ -77,8 +102,13 @@ func LoadOrCreateIdentity(dir string, now time.Time) (tls.Certificate, error) {
 		c.Leaf, _ = x509.ParseCertificate(c.Certificate[0])
 		return c, nil
 	}
-	if !errors.Is(kerr, os.ErrNotExist) && kerr != nil {
-		return tls.Certificate{}, kerr
+	for _, e := range []error{kerr, cerr} {
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return tls.Certificate{}, e
+		}
+	}
+	if kerr == nil || cerr == nil {
+		return tls.Certificate{}, errIdentityBusy // one file is there: wait for the other
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -101,10 +131,23 @@ func LoadOrCreateIdentity(dir string, now time.Time) (tls.Certificate, error) {
 	}
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder})
 	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := writePrivate(keyPath, keyPEM); err != nil {
+	suffix := fmt.Sprintf(".tmp-%d-%x", os.Getpid(), serial.Bytes()[:4])
+	tmpKey, tmpCert := keyPath+suffix, certPath+suffix
+	defer os.Remove(tmpKey)
+	defer os.Remove(tmpCert)
+	if err := writePrivate(tmpKey, keyPEM); err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := writePrivate(certPath, certPEM); err != nil {
+	if err := writePrivate(tmpCert, certPEM); err != nil {
+		return tls.Certificate{}, err
+	}
+	if err := os.Link(tmpKey, keyPath); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return tls.Certificate{}, errIdentityBusy // another process won; use its pair
+		}
+		return tls.Certificate{}, err
+	}
+	if err := os.Link(tmpCert, certPath); err != nil {
 		return tls.Certificate{}, err
 	}
 	c, err := tls.X509KeyPair(certPEM, keyPEM)

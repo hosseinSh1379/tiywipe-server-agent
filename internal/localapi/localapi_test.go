@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -340,5 +341,205 @@ func TestFingerprintNormalization(t *testing.T) {
 		if _, err := NormalizeFingerprint(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestManualSelectionNeedsTheConfigurationAndExactConfirmationWords(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		e := start(t, func(c *config.Config) {
+			c.RemoteCleanup.Enabled = true
+			c.RemoteCleanup.AllowedCategories = []string{"logs"}
+			c.RemoteCleanup.AllowManualSelection = allow
+		})
+		c := validCert(t)
+		e.pair(c)
+		cl := e.client(&c, 0)
+		if _, body, _ := e.do(cl, "GET", "/v1/cleanup", ""); body["manual_selection"] != allow {
+			t.Fatalf("state: %v", body)
+		}
+		scan := strings.Repeat("a", 32)
+		want := map[bool]string{false: "manual_selection_disabled", true: "invalid_request"}[allow]
+		cases := map[string]string{
+			`{"scan_id":"` + scan + `","categories":["logs"],"confirm":"delete","items":["0123456789ab"],"confirm_review":"yes"}`:                                      "confirmation_required",
+			`{"scan_id":"` + scan + `","categories":["logs"],"confirm":"delete","items":["0123456789ab"],"confirm_review":"delete-reviewed","confirm_high_risk":"ok"}`: "confirmation_required",
+			`{"scan_id":"` + scan + `","categories":["logs"],"confirm":"delete","items":["/etc/shadow"],"confirm_review":"delete-reviewed"}`:                           want,
+		}
+		for b, w := range cases {
+			if _, body, _ := e.do(cl, "POST", "/v1/cleanup/run", b); body["error"] != w {
+				t.Errorf("allow=%v %s: %v, want %s", allow, b, body, w)
+			}
+		}
+		if allow {
+			code, body, _ := e.do(cl, "POST", "/v1/cleanup/run", `{"scan_id":"`+scan+`","categories":["logs"],"confirm":"delete","items":["0123456789ab"],"confirm_review":"delete-reviewed"}`)
+			if code != 202 {
+				t.Fatalf("valid manual request: %d %v", code, body)
+			}
+			reqs, _ := os.ReadDir(filepath.Join(e.helper, "requests"))
+			data, _ := os.ReadFile(filepath.Join(e.helper, "requests", reqs[len(reqs)-1].Name()))
+			var req helper.Request
+			if err := json.Unmarshal(data, &req); err != nil || !req.ConfirmReview || req.ConfirmHighRisk || len(req.Items) != 1 {
+				t.Fatalf("queued: %s", data)
+			}
+		}
+	}
+}
+
+func TestLogRotationNeedsTheConfigurationAndItsConfirmationWord(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		e := start(t, func(c *config.Config) {
+			c.RemoteCleanup.Enabled = true
+			c.RemoteCleanup.AllowedCategories = []string{"logs"}
+			c.RemoteCleanup.AllowLogRotation = allow
+		})
+		c := validCert(t)
+		e.pair(c)
+		cl := e.client(&c, 0)
+		if _, body, _ := e.do(cl, "GET", "/v1/cleanup", ""); body["log_rotation"] != allow {
+			t.Fatalf("state: %v", body)
+		}
+		preview := strings.Repeat("b", 32)
+		if !allow {
+			for _, p := range []string{"/v1/cleanup/rotate-logs/preview", "/v1/cleanup/rotate-logs"} {
+				if code, body, _ := e.do(cl, "POST", p, `{"preview_id":"`+preview+`","confirm":"rotate-logs"}`); p == "/v1/cleanup/rotate-logs/preview" && (code != 400 || body["error"] == nil) {
+					t.Errorf("%s: %d %v", p, code, body) // unknown fields are rejected before the configuration is consulted
+				} else if p == "/v1/cleanup/rotate-logs" && (code != 403 || body["error"] != "log_rotation_disabled") {
+					t.Errorf("%s disabled: %d %v", p, code, body)
+				}
+			}
+			if code, body, _ := e.do(cl, "POST", "/v1/cleanup/rotate-logs/preview", `{}`); code != 403 || body["error"] != "log_rotation_disabled" {
+				t.Errorf("preview disabled: %d %v", code, body)
+			}
+			if entries, _ := os.ReadDir(filepath.Join(e.helper, "requests")); len(entries) != 0 {
+				t.Fatal("a rotation request reached the helper although it is disabled")
+			}
+			continue
+		}
+		for b, w := range map[string]string{
+			`{"preview_id":"` + preview + `"}`:                                           "confirmation_required",
+			`{"preview_id":"` + preview + `","confirm":"delete"}`:                        "confirmation_required",
+			`{"preview_id":"../../etc","confirm":"rotate-logs"}`:                         "invalid_request",
+			`{"preview_id":"` + preview + `","confirm":"rotate-logs","path":"/var/log"}`: "invalid_json",
+		} {
+			if _, body, _ := e.do(cl, "POST", "/v1/cleanup/rotate-logs", b); body["error"] != w {
+				t.Errorf("%s: %v, want %s", b, body, w)
+			}
+		}
+		code, body, _ := e.do(cl, "POST", "/v1/cleanup/rotate-logs", `{"preview_id":"`+preview+`","confirm":"rotate-logs"}`)
+		if code != 202 {
+			t.Fatalf("valid rotation: %d %v", code, body)
+		}
+		reqs, _ := os.ReadDir(filepath.Join(e.helper, "requests"))
+		data, _ := os.ReadFile(filepath.Join(e.helper, "requests", reqs[len(reqs)-1].Name()))
+		var req helper.Request
+		if err := json.Unmarshal(data, &req); err != nil || req.Op != helper.OpRotate || !req.ConfirmRotate || req.ScanID != preview || len(req.Categories) != 0 {
+			t.Fatalf("queued: %s", data)
+		}
+	}
+}
+
+// Re-pairing the same certificate under the same name (a repair or update from the desktop) is reported as
+// "already paired", not as a name clash with its own entry; a different certificate with that name is a clash.
+func TestRepairingTheSameDesktopReportsAlreadyPaired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "api-clients.json")
+	fp := strings.Repeat("ab", 32)
+	if _, err := AddClient(path, "laptop-abababab", fp, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := AddClient(path, "laptop-abababab", fp, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "already paired as") {
+		t.Fatalf("same desktop: %v", err)
+	}
+	_, err = AddClient(path, "laptop-abababab", strings.Repeat("cd", 32), time.Now())
+	if err == nil || !strings.Contains(err.Error(), "a desktop named") {
+		t.Fatalf("other desktop, same name: %v", err)
+	}
+}
+
+// The agent service and `sudo tidywipe api fingerprint` may create the identity at the same moment on a fresh
+// installation: everyone must end up with the same pair, and no temporary files may stay behind.
+func TestConcurrentIdentityCreationAgrees(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		dir := t.TempDir()
+		const n = 8
+		fps := make(chan string, n)
+		errs := make(chan error, n)
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			go func() {
+				<-start
+				c, err := LoadOrCreateIdentity(dir, time.Now())
+				if err != nil {
+					errs <- err
+					return
+				}
+				fps <- Fingerprint(c.Certificate[0])
+			}()
+		}
+		close(start)
+		seen := map[string]bool{}
+		for i := 0; i < n; i++ {
+			select {
+			case err := <-errs:
+				t.Fatalf("round %d: %v", round, err)
+			case fp := <-fps:
+				seen[fp] = true
+			}
+		}
+		if len(seen) != 1 {
+			t.Fatalf("round %d: %d different identities", round, len(seen))
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 2 {
+			names := []string{}
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("round %d: files left: %v", round, names)
+		}
+	}
+}
+
+// A key without its certificate (an interrupted creation) is reported, not silently replaced.
+func TestIncompleteIdentityIsReported(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, serverKeyFile), []byte("x"), 0o600)
+	old := identityWait
+	identityWait = 200 * time.Millisecond
+	defer func() { identityWait = old }()
+	if _, err := LoadOrCreateIdentity(dir, time.Now()); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A request the helper never picks up (systemd refused to start it) is withdrawn after helperStartTimeout: the job
+// reports failed instead of running forever, the request is gone so it can never run later, and a new job is allowed.
+func TestUnpickedRequestIsWithdrawnAndReportedFailed(t *testing.T) {
+	now := time.Now()
+	e := start(t, func(c *config.Config) {
+		c.RemoteCleanup.Enabled = true
+		c.RemoteCleanup.AllowedCategories = []string{"logs"}
+	})
+	e.srv.Now = func() time.Time { return now }
+	c := validCert(t)
+	e.pair(c)
+	cl := e.client(&c, 0)
+	code, body, _ := e.do(cl, "POST", "/v1/cleanup/scan", ``)
+	if code != 202 {
+		t.Fatalf("scan: %d %v", code, body)
+	}
+	job := body["job_id"].(string)
+	if _, body, _ := e.do(cl, "GET", "/v1/jobs/"+job, ""); body["state"] != "running" {
+		t.Fatalf("fresh job: %v", body)
+	}
+	now = now.Add(helperStartTimeout + time.Second)
+	_, body, _ = e.do(cl, "GET", "/v1/jobs/"+job, "")
+	if body["state"] != helper.StateFailed || !strings.Contains(fmt.Sprint(body["result"]), "didn't start") {
+		t.Fatalf("stale job: %v", body)
+	}
+	if reqs, _ := os.ReadDir(filepath.Join(e.helper, "requests")); len(reqs) != 0 {
+		t.Fatalf("request left in the spool: %v", reqs)
+	}
+	if code, body, _ := e.do(cl, "POST", "/v1/cleanup/scan", ``); code != 202 {
+		t.Fatalf("new job after a withdrawn one: %d %v", code, body)
 	}
 }

@@ -260,24 +260,31 @@ root-owned so the agent can read it but never change who may connect.`,
 		}})
 
 	var root string
-	var autoCleanup, remoteCleanup, dryRun, purge bool
+	var autoCleanup, remoteCleanup, localAPI, localAPIInConfig, dryRun, purge bool
 	register(&command{name: "agent install", summary: "Install the binary, configuration and systemd service",
-		usage: "[--enable-auto-cleanup] [--enable-remote-cleanup] [--dry-run]",
+		usage: "[--enable-auto-cleanup] [--enable-remote-cleanup] [--enable-local-api] [--enable-local-api-in-config] [--dry-run]",
 		help: `Creates the unprivileged system user tidywipe-agent, installs /usr/local/bin/tidywipe, writes
 /etc/tidywipe-agent/config.yaml (kept if it exists) and tidywipe-agent.service, then enables the service.
 The service monitors and scans only. --enable-auto-cleanup additionally installs a daily root timer that runs
 'tidywipe cleanup --automatic'; it deletes nothing unless cleanup.automatic is true and categories are listed in
 cleanup.automatic_categories. --enable-remote-cleanup installs the privileged helper (tidywipe-helper.path and
 tidywipe-helper.service) that runs scans and cleanups requested by a paired desktop through the local API; it refuses every request unless
-remote_cleanup.enabled is true, and cleans only remote_cleanup.allowed_categories.`,
+remote_cleanup.enabled is true, and cleans only remote_cleanup.allowed_categories. --enable-local-api writes a new
+configuration with the loopback-only local API switched on (an existing configuration is kept unchanged); a desktop
+can connect only after root pairs it with 'tidywipe clients add'. --enable-local-api-in-config turns the local API on in
+an EXISTING configuration (update, repair): only local_api.enabled is changed, the previous file is kept next to it
+as config.yaml.bak-<time>, and nothing is changed if the file can't be edited safely.`,
 		flags: func(fs *flag.FlagSet) {
 			fs.StringVar(&root, "root", "/", "install below this directory instead of / (packaging and tests; no system changes)")
 			fs.BoolVar(&autoCleanup, "enable-auto-cleanup", false, "also install the daily automatic cleanup timer")
 			fs.BoolVar(&remoteCleanup, "enable-remote-cleanup", false, "also install the privileged helper for cleanup requested through the local API")
+			fs.BoolVar(&localAPI, "enable-local-api", false, "write a new configuration with the loopback-only local API enabled (an existing one is kept)")
+			fs.BoolVar(&localAPIInConfig, "enable-local-api-in-config", false, "set local_api.enabled: true in an existing configuration (only that value; a backup is kept)")
 			fs.BoolVar(&dryRun, "dry-run", false, "only show what would be done")
 		},
 		run: func(a *App, _ *flag.FlagSet, _ []string) int {
-			p, err := install.Install(install.Options{Root: root, EnableAutoCleanup: autoCleanup, EnableRemoteCleanup: remoteCleanup, DryRun: dryRun})
+			p, err := install.Install(install.Options{Root: root, EnableAutoCleanup: autoCleanup, EnableRemoteCleanup: remoteCleanup,
+				EnableLocalAPI: localAPI, EnableLocalAPIInConfig: localAPIInConfig, DryRun: dryRun})
 			return a.printPlan(p, err, dryRun)
 		}})
 

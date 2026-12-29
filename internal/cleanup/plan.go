@@ -39,21 +39,33 @@ type PlanItem struct {
 	Dev              uint64 `json:"dev,omitempty"`
 	Ino              uint64 `json:"ino,omitempty"`
 	MtimeNsec        int64  `json:"mtime_nsec,omitempty"`
+	// Risk is empty or RiskSafe for SAFE_TO_CLEAN items. RiskCaution and RiskHigh mark REVIEW_REQUIRED files that
+	// are deleted only when a request names them one by one (PlanOptions.Items) with the matching confirmations.
+	Risk string `json:"risk,omitempty"`
 }
+
+// Manual reports whether the item is a REVIEW_REQUIRED file that only an explicit selection may delete.
+func (it *PlanItem) Manual() bool { return it.Risk == RiskCaution || it.Risk == RiskHigh }
 
 // MaxPlanItems bounds a plan (and the memory of the scan that builds it).
 const MaxPlanItems = 100_000
 
-// PlanFrom builds the plan from a scan result: SAFE_TO_CLEAN candidates only.
+// PlanFrom builds the plan from a scan result: SAFE_TO_CLEAN candidates, plus REVIEW_REQUIRED file candidates with a
+// verified file reference (marked with their Risk; deleted only when selected one by one).
 func PlanFrom(res *ScanResult, scanID string, now time.Time) *Plan {
 	p := &Plan{ScanID: scanID, CreatedAt: now.UTC()}
 	for i := range res.Candidates {
 		c := &res.Candidates[i]
-		if c.Classification != Safe || len(p.Items) >= MaxPlanItems {
+		manual := c.Classification == Review && c.Method == MethodUnlink && c.file != nil && !c.HasFlag(FlagHardLink)
+		if (c.Classification != Safe && !manual) || len(p.Items) >= MaxPlanItems {
 			continue
 		}
 		it := PlanItem{CandidateID: c.ID, Category: c.Category, Resource: c.Resource, Method: c.Method, SizeBytes: c.SizeBytes,
 			RecoverableBytes: c.RecoverableBytes}
+		if manual {
+			it.Risk = ReviewRisk(c)
+			it.RecoverableBytes = c.file.recoverable
+		}
 		if c.file != nil {
 			it.Scope, it.ScopeDev, it.ScopeIno, it.Rel = c.file.scopeRoot, c.file.scopeID.Dev, c.file.scopeID.Ino, c.file.rel
 			it.Dev, it.Ino, it.MtimeNsec = c.file.expect.ID.Dev, c.file.expect.ID.Ino, c.file.expect.MtimeNsec
@@ -73,6 +85,33 @@ type PlanOptions struct {
 	ShouldStop func() bool
 	Progress   func(done, total int, o Outcome)
 	RunID      string // optional; a fresh id is generated when empty
+
+	// Items, when not empty, restricts the run to these candidate ids of the plan (advanced manual selection). Ids
+	// that are not in the plan, or whose category is not selected, are skipped and reported; nothing else is touched.
+	Items []string
+	// AllowManual comes from the configuration (remote_cleanup.allow_manual_selection), never from the requester.
+	AllowManual bool
+	// ConfirmReview and ConfirmHighRisk are the requester's explicit confirmations for REVIEW_REQUIRED items
+	// (RiskCaution and RiskHigh). Without them such items are skipped, even when selected.
+	ConfirmReview   bool
+	ConfirmHighRisk bool
+}
+
+// manualRefusal returns why a REVIEW_REQUIRED item may not be deleted in this run ("" when it may).
+func manualRefusal(it *PlanItem, opt *PlanOptions, selected bool) string {
+	switch {
+	case !it.Manual():
+		return ""
+	case !selected:
+		return "review item: deleted only when selected one by one"
+	case !opt.AllowManual:
+		return "manual selection is disabled on this server (remote_cleanup.allow_manual_selection)"
+	case !opt.ConfirmReview:
+		return "review item without the review confirmation"
+	case it.Risk == RiskHigh && !opt.ConfirmHighRisk:
+		return "high-risk item without the high-risk confirmation"
+	}
+	return ""
 }
 
 // ErrPlanCategory is returned when a selected category is not cleanable here.
@@ -114,11 +153,32 @@ func ExecutePlan(ctx context.Context, s *Scanner, audit Auditor, lockPath string
 	run.Host, _ = os.Hostname()
 
 	var items []*PlanItem
-	for i := range plan.Items {
-		if slices.Contains(opt.Categories, plan.Items[i].Category) {
-			items = append(items, &plan.Items[i])
+	var unknown []string
+	if len(opt.Items) > 0 {
+		want := map[string]bool{}
+		for _, id := range opt.Items {
+			want[id] = true
+		}
+		for i := range plan.Items {
+			if want[plan.Items[i].CandidateID] {
+				items = append(items, &plan.Items[i])
+				delete(want, plan.Items[i].CandidateID)
+			}
+		}
+		for _, id := range opt.Items {
+			if want[id] {
+				unknown = append(unknown, id)
+				delete(want, id)
+			}
+		}
+	} else {
+		for i := range plan.Items {
+			if slices.Contains(opt.Categories, plan.Items[i].Category) && !plan.Items[i].Manual() {
+				items = append(items, &plan.Items[i])
+			}
 		}
 	}
+	total := len(items) + len(unknown)
 	fresh := safefs.ScanOpenFiles(s.ProcRoot, 2_000_000)
 	deletions := 0
 	done := 0
@@ -141,11 +201,22 @@ func ExecutePlan(ctx context.Context, s *Scanner, audit Auditor, lockPath string
 		}
 		done++
 		if opt.Progress != nil {
-			opt.Progress(done, len(items), o)
+			opt.Progress(done, total, o)
 		}
 	}
 
+	for _, id := range unknown {
+		record(&PlanItem{CandidateID: id}, ActionSkipped, 0, "refused: not part of this scan")
+	}
 	for _, it := range items {
+		if !slices.Contains(opt.Categories, it.Category) {
+			record(it, ActionSkipped, 0, "refused: category "+it.Category+" is not selected")
+			continue
+		}
+		if why := manualRefusal(it, &opt, len(opt.Items) > 0); why != "" {
+			record(it, ActionSkipped, 0, "refused: "+why)
+			continue
+		}
 		if opt.ShouldStop != nil && opt.ShouldStop() {
 			run.Aborted = "cancelled"
 			break

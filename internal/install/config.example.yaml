@@ -75,6 +75,14 @@ cleanup:
     enabled: true
     root: /var/lib/docker/containers
     warn_size_mb: 100
+  service_logs:                     # logs a running service keeps open: never deleted or truncated while open,
+    enabled: true                   # only rotated with the service's own mechanism (remote_cleanup.allow_log_rotation)
+    nginx_directories: [/var/log/nginx]  # approved nginx log directories: active logs are renamed, nginx reopens
+                                    # them on SIGUSR1, and the renamed file is gzipped once nginx has closed it
+    postgresql_directories: [/var/lib/pgsql/data/log]  # approved PostgreSQL logging-collector directories:
+                                    # inactive files only (/var/lib/postgresql is protected and never touched)
+    retention_days: 30              # inactive PostgreSQL logs this old are deleted; younger ones are compressed
+    min_rotate_mb: 50               # an active nginx log is rotated from this size
 
 analysis:
   max_scan_entries: 200000          # upper bound on filesystem entries per scan
@@ -87,3 +95,6 @@ remote_cleanup:                     # scans and cleanups requested by a paired d
   allowed_categories: []            # the only categories that may ever be cleaned remotely, e.g. [logs, diagnostics];
                                     # empty with enabled: true = scan-only (remote scan and preview, nothing deleted)
   max_scan_age_minutes: 30          # a cleanup must follow a scan that is at most this old
+  allow_manual_selection: false     # true lets the desktop's Advanced Manual Cleanup delete REVIEW_REQUIRED files its
+                                    # user selects one by one (ids from a stored scan, verified again; never paths)
+  allow_log_rotation: false         # true allows the desktop's "Safely rotate and clean logs" (cleanup.service_logs)

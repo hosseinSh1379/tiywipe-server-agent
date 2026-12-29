@@ -4,7 +4,29 @@
 set -eu
 version=${1:?usage: build-release.sh VERSION}
 cd "$(dirname "$0")/.."
+# The binaries include Go's standard library (TLS, HTTP, x509), so a release needs a current Go: 1.1.0 was once
+# built with an outdated toolchain that carried known standard-library vulnerabilities. Raise MIN_GO with each Go
+# security release; check the result with: govulncheck -mode binary dist/<version>/tidywipe-linux-amd64
+MIN_GO=1.27.5
+have=$(go env GOVERSION | sed 's/^go//; s/[^0-9.].*$//')
+if [ "$(printf '%s\n%s\n' "$MIN_GO" "$have" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" != "$MIN_GO" ]; then
+  echo "build-release.sh: Go $have is older than $MIN_GO; build with a current Go toolchain" >&2; exit 1
+fi
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+# A build from uncommitted changes says so: its commit id alone would describe different code.
+if [ "$commit" != unknown ] && ! git diff --quiet HEAD -- . 2>/dev/null; then commit="$commit-dirty"; fi
+if [ "$commit" != unknown ] && [ -n "$(git ls-files --others --exclude-standard -- . 2>/dev/null)" ]; then case $commit in *-dirty) ;; *) commit="$commit-dirty" ;; esac; fi
+# "-dirty" alone would make two builds of different uncommitted code look the same: add the git tree id of the agent's
+# source as it is now (tracked and untracked, ignored files left out), computed in a temporary index so the real index
+# is untouched. The same source always gives the same id. A dirty build's date is its build time (the commit date would
+# not describe it).
+case $commit in *-dirty)
+  idx=$(mktemp); cp "$(git rev-parse --git-path index)" "$idx"
+  src=$(GIT_INDEX_FILE=$idx git add -A -- . && GIT_INDEX_FILE=$idx git write-tree --prefix="$(git rev-parse --show-prefix)")
+  rm -f "$idx"
+  commit="$commit.src-$(printf %.12s "$src")"
+  : "${SOURCE_DATE_EPOCH:=$(date +%s)}" ;;
+esac
 # Reproducible: the build date is the commit date (or SOURCE_DATE_EPOCH), not the wall clock.
 epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}
 date=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)

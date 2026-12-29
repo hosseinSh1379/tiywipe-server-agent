@@ -41,8 +41,12 @@ func TestPlanDeletesOnlyPreviewedSafeItemsOfSelectedCategories(t *testing.T) {
 	tmpOld := e.file(filepath.Join(e.tmp, "old.bin"), 100, 30)
 	p := scanPlan(t, e)
 	for _, it := range p.Items {
-		if it.Resource == active || it.Resource == auth || it.Resource == key {
+		if it.Resource == active || it.Resource == key {
 			t.Fatalf("non-safe item planned: %s", it.Resource)
+		}
+		// A REVIEW_REQUIRED file may be in the plan, marked for explicit selection only (never cleaned by category).
+		if it.Resource == auth && (!it.Manual() || it.Risk != RiskHigh) {
+			t.Fatalf("review item planned as safe: %+v", it)
 		}
 	}
 	late := e.file(filepath.Join(e.logs, "new.log.1"), 100, 90) // appeared after the scan: not in the preview
@@ -195,5 +199,147 @@ func TestPlanWithIncompleteOpenIndexSkipsHeldFiles(t *testing.T) {
 	run := execPlan(t, e, p, "logs")
 	if exists(free) || !exists(held) || run.Deleted != 1 || run.Skipped != 1 {
 		t.Fatalf("free deleted=%v held kept=%v run=%+v", !exists(free), exists(held), run)
+	}
+}
+
+// ---- advanced manual selection ----------------------------------------------------------------------------------
+
+func scanPlanRecent(t *testing.T, e *env) *Plan {
+	t.Helper()
+	sc := e.scanner()
+	sc.IncludeRecent = true
+	res, err := sc.Scan(context.Background())
+	must(t, err)
+	b, err := json.Marshal(PlanFrom(res, "scan1", time.Now()))
+	must(t, err)
+	var q Plan
+	must(t, json.Unmarshal(b, &q))
+	return &q
+}
+
+func planItem(t *testing.T, p *Plan, path string) PlanItem {
+	t.Helper()
+	for _, it := range p.Items {
+		if it.Resource == path {
+			return it
+		}
+	}
+	t.Fatalf("%s is not in the plan: %+v", path, p.Items)
+	return PlanItem{}
+}
+
+func execManual(t *testing.T, e *env, p *Plan, opt PlanOptions) *RunResult {
+	t.Helper()
+	if len(opt.Categories) == 0 {
+		opt.Categories = []string{"logs"}
+	}
+	run, err := ExecutePlan(context.Background(), e.scanner(), e.audit, e.lock, p, opt)
+	must(t, err)
+	return run
+}
+
+func TestRecentFilesAreListedOnlyWhenRequestedAndNeverAsSafe(t *testing.T) {
+	e := newEnv(t)
+	recent := e.file(filepath.Join(e.logs, "app.log.1"), 100, 2)
+	res, err := e.scanner().Scan(context.Background())
+	must(t, err)
+	if find(res, recent) != nil {
+		t.Fatal("a file inside its retention period was listed without IncludeRecent")
+	}
+	p := scanPlanRecent(t, e)
+	it := planItem(t, p, recent)
+	if it.Risk != RiskCaution || !it.Manual() {
+		t.Fatalf("recent log: %+v", it)
+	}
+	// A category run (the existing remote cleanup) never deletes review items, and neither does --safe.
+	if run := execPlan(t, e, p, "logs"); run.Deleted != 0 || !exists(recent) {
+		t.Fatalf("category run deleted a review item: %+v", run)
+	}
+	run, err := Run(context.Background(), e.scanner(), e.audit, e.lock, Options{Mode: ModeSafe})
+	must(t, err)
+	if run.Deleted != 0 || !exists(recent) {
+		t.Fatalf("--safe deleted a review item: %+v", run)
+	}
+}
+
+func TestReviewItemsNeedSelectionConfigurationAndConfirmations(t *testing.T) {
+	e := newEnv(t)
+	recent := e.file(filepath.Join(e.logs, "app.log.1"), 100, 2)
+	auth := e.file(filepath.Join(e.logs, "auth.log.1"), 100, 90)
+	safe := e.file(filepath.Join(e.logs, "old.log.3.gz"), 100, 90)
+	p := scanPlanRecent(t, e)
+	r, a := planItem(t, p, recent), planItem(t, p, auth)
+	if a.Risk != RiskHigh {
+		t.Fatalf("auth log risk: %+v", a)
+	}
+	steps := []struct {
+		opt     PlanOptions
+		deleted []string
+	}{
+		{PlanOptions{Items: []string{r.CandidateID}}, nil},                                                      // configuration off
+		{PlanOptions{Items: []string{r.CandidateID}, AllowManual: true}, nil},                                   // not confirmed
+		{PlanOptions{Items: []string{a.CandidateID}, AllowManual: true, ConfirmReview: true}, nil},              // high risk not confirmed
+		{PlanOptions{Items: []string{r.CandidateID}, AllowManual: true, ConfirmReview: true}, []string{recent}}, // caution: allowed
+		{PlanOptions{Items: []string{a.CandidateID}, AllowManual: true, ConfirmReview: true, ConfirmHighRisk: true}, []string{auth}},
+	}
+	for i, st := range steps {
+		run := execManual(t, e, p, st.opt)
+		if run.Deleted != len(st.deleted) {
+			t.Fatalf("step %d: %+v", i, run)
+		}
+		for _, f := range st.deleted {
+			if exists(f) {
+				t.Fatalf("step %d: %s not deleted", i, f)
+			}
+		}
+	}
+	if !exists(safe) {
+		t.Fatal("an item that was not selected was deleted")
+	}
+}
+
+func TestManualSelectionRefusesForgedIdsAndUnselectedCategories(t *testing.T) {
+	e := newEnv(t)
+	recent := e.file(filepath.Join(e.logs, "app.log.1"), 100, 2)
+	tmp := e.file(filepath.Join(e.tmp, "fresh.bin"), 100, 1)
+	safe := e.file(filepath.Join(e.logs, "old.log.3.gz"), 100, 90)
+	p := scanPlanRecent(t, e)
+	tmpItem := planItem(t, p, tmp)
+	run := execManual(t, e, p, PlanOptions{Items: []string{"deadbeef0000", tmpItem.CandidateID}, AllowManual: true, ConfirmReview: true})
+	if run.Deleted != 0 || run.Skipped != 2 || !exists(tmp) || !exists(recent) || !exists(safe) {
+		t.Fatalf("run: %+v", run)
+	}
+	var forged, category bool
+	for _, o := range run.Outcomes {
+		forged = forged || (o.CandidateID == "deadbeef0000" && o.Detail == "refused: not part of this scan")
+		category = category || (o.CandidateID == tmpItem.CandidateID && o.Detail == "refused: category temporary_files is not selected")
+	}
+	if !forged || !category {
+		t.Fatalf("outcomes: %+v", run.Outcomes)
+	}
+}
+
+func TestManualItemsGetTheSameDeletionChecks(t *testing.T) {
+	e := newEnv(t)
+	sub := filepath.Join(e.logs, "sub")
+	inSub := e.file(filepath.Join(sub, "x.log.1"), 100, 2)
+	opened := e.file(filepath.Join(e.logs, "opened.log.1"), 100, 2)
+	linked := e.file(filepath.Join(e.logs, "linked.log.1"), 100, 2)
+	must(t, os.Link(linked, filepath.Join(e.logs, "linked-copy.log.1")))
+	p := scanPlanRecent(t, e)
+	for _, it := range p.Items {
+		if it.Resource == linked {
+			t.Fatal("a hard-linked file was planned")
+		}
+	}
+	a, b := planItem(t, p, inSub), planItem(t, p, opened)
+	outside := filepath.Join(e.root, "outside")
+	victim := e.file(filepath.Join(outside, "x.log.1"), 100, 2)
+	must(t, os.Rename(sub, filepath.Join(e.root, "moved")))
+	must(t, os.Symlink(outside, sub))
+	e.openByFakeProcess(opened)
+	run := execManual(t, e, p, PlanOptions{Items: []string{a.CandidateID, b.CandidateID}, AllowManual: true, ConfirmReview: true})
+	if run.Deleted != 0 || run.Skipped != 2 || !exists(victim) || !exists(opened) {
+		t.Fatalf("run: %+v", run)
 	}
 }

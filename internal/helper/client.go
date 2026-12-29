@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -19,6 +20,9 @@ import (
 type Client struct {
 	Dirs Dirs
 	Now  func() time.Time
+
+	mu      sync.Mutex
+	pending map[string]string // job id -> request file name, for Withdraw
 }
 
 // NewJobID returns a random 32-hex-character job id.
@@ -59,13 +63,39 @@ func (c *Client) Submit(req *Request) error {
 	if c.Now != nil {
 		now = c.Now
 	}
+	name := fmt.Sprintf("req-%d-%s.json", now().UnixNano(), req.JobID)
 	if werr == nil {
-		werr = os.Rename(tmp, filepath.Join(dir, fmt.Sprintf("req-%d-%s.json", now().UnixNano(), req.JobID)))
+		werr = os.Rename(tmp, filepath.Join(dir, name))
 	}
 	if werr != nil {
 		_ = os.Remove(tmp)
+		return werr
 	}
-	return werr
+	c.mu.Lock()
+	if c.pending == nil {
+		c.pending = map[string]string{}
+	}
+	c.pending[req.JobID] = name
+	c.mu.Unlock()
+	return nil
+}
+
+// Withdraw removes a request the helper hasn't picked up yet (the helper removes each request when it takes it).
+// It reports true when the request was still queued and is now gone, so the job can never run; false when the
+// helper already took it (or it isn't known to this process).
+func (c *Client) Withdraw(jobID string) (bool, error) {
+	c.mu.Lock()
+	name, ok := c.pending[jobID]
+	delete(c.pending, jobID)
+	c.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	err := os.Remove(filepath.Join(c.Dirs.Requests(), name))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // Cancel asks the helper to stop a job.

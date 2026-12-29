@@ -1,6 +1,7 @@
 #!/bin/sh
 # TidyWipe server agent installer. Run from the extracted release archive:
-#   sudo ./install.sh [--enable-auto-cleanup] [--enable-remote-cleanup] [--dry-run]
+#   sudo ./install.sh [--enable-auto-cleanup] [--enable-remote-cleanup] [--enable-local-api]
+#                     [--enable-local-api-in-config] [--dry-run]
 #
 # 1. verifies the binary against SHA256SUMS
 # 2. installs /usr/local/bin/tidywipe, /etc/tidywipe-agent/config.yaml (kept if present) and
@@ -18,8 +19,8 @@ root=${TIDYWIPE_ROOT:-/}
 args=""
 for a in "$@"; do
   case "$a" in
-    --enable-auto-cleanup|--enable-remote-cleanup|--dry-run) args="$args $a" ;;
-    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --enable-auto-cleanup|--enable-remote-cleanup|--enable-local-api|--enable-local-api-in-config|--dry-run) args="$args $a" ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option $a" >&2; exit 4 ;;
   esac
 done

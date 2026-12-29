@@ -48,6 +48,10 @@ type Scanner struct {
 	// Keep, if set, selects which candidates are retained (e.g. only SAFE_TO_CLEAN ones of the selected categories
 	// during a cleanup run). Totals still count every candidate.
 	Keep func(c *Candidate) bool
+	// IncludeRecent also lists files that are still inside their retention period or minimum age, as
+	// REVIEW_REQUIRED (never deleted automatically or by --safe). The helper sets it when
+	// remote_cleanup.allow_manual_selection is on, so a desktop user can select them one by one.
+	IncludeRecent bool
 
 	byCat map[string]*CategorySummary
 	// afterScan is a test hook run when Scan finishes.
@@ -183,8 +187,23 @@ func (s *Scanner) logRule(rel, name string, st *unix.Stat_t, ageDays, minAge int
 			return c, true
 		}
 		return nil, false
+	case ageDays < minAge && authLogRe.MatchString(stripped):
+		if !s.IncludeRecent {
+			return nil, false
+		}
+		c := &Candidate{Classification: Review, Method: MethodUnlink,
+			Reason: fmt.Sprintf("rotated authentication/audit log, %d days old (retention %d days); keep it as long as your security retention policy requires", ageDays, minAge)}
+		c.flag(FlagSecurityLog)
+		c.flag(FlagRecent)
+		return c, true
 	case ageDays < minAge:
-		return nil, false // rotated, but within the retention period
+		if !s.IncludeRecent {
+			return nil, false // rotated, but within the retention period
+		}
+		c := &Candidate{Classification: Review, Method: MethodUnlink,
+			Reason: fmt.Sprintf("rotated log, %d days old, still within the %d-day retention; delete it only if you don't need it", ageDays, minAge)}
+		c.flag(FlagRecent)
+		return c, true
 	case authLogRe.MatchString(stripped):
 		c := &Candidate{Classification: Review, Method: MethodUnlink,
 			Reason: fmt.Sprintf("rotated authentication/audit log older than %d days; keep it as long as your security retention policy requires", minAge)}
@@ -205,6 +224,12 @@ func filepathExtCompressed(name string) string {
 }
 
 func (s *Scanner) tempRule(rel, name string, st *unix.Stat_t, ageDays, minAge int) (*Candidate, bool) {
+	if ageDays < minAge && s.IncludeRecent && minAge > 0 {
+		c := &Candidate{Classification: Review, Method: MethodUnlink,
+			Reason: fmt.Sprintf("changed %d days ago, younger than the %d-day minimum in an approved directory; a program may still need it", ageDays, minAge)}
+		c.flag(FlagRecent)
+		return c, true
+	}
 	if ageDays < minAge {
 		return nil, false
 	}
@@ -215,6 +240,12 @@ func (s *Scanner) tempRule(rel, name string, st *unix.Stat_t, ageDays, minAge in
 func (s *Scanner) diagnosticRule(rel, name string, st *unix.Stat_t, ageDays, minAge int) (*Candidate, bool) {
 	if !crashRe.MatchString(name) {
 		return nil, false
+	}
+	if ageDays < minAge && s.IncludeRecent && minAge > 0 {
+		c := &Candidate{Classification: Review, Method: MethodUnlink,
+			Reason: fmt.Sprintf("crash report or core dump, %d days old (minimum %d); it may still be needed to investigate a crash", ageDays, minAge)}
+		c.flag(FlagRecent)
+		return c, true
 	}
 	if ageDays < minAge {
 		return nil, false
@@ -425,12 +456,16 @@ func (s *Scanner) finishFile(c *Candidate, cat, scope string, scopeID safefs.Fil
 	if unix.Access(filepath.Dir(path), unix.W_OK) != nil {
 		c.flag(FlagNeedsRoot)
 	}
-	if c.Classification == Safe {
-		c.RecoverableBytes = st.Blocks * 512
-		if c.RecoverableBytes > c.SizeBytes && c.SizeBytes > 0 {
-			c.RecoverableBytes = c.SizeBytes
+	recoverable := st.Blocks * 512
+	if recoverable > c.SizeBytes && c.SizeBytes > 0 {
+		recoverable = c.SizeBytes
+	}
+	manual := c.Classification == Review && c.Method == MethodUnlink && !c.HasFlag(FlagHardLink)
+	if c.Classification == Safe || manual {
+		if c.Classification == Safe {
+			c.RecoverableBytes = recoverable // REVIEW items are never counted as recoverable
 		}
-		c.file = &fileRef{scopeRoot: scope, scopeID: scopeID, rel: rel,
+		c.file = &fileRef{scopeRoot: scope, scopeID: scopeID, rel: rel, recoverable: recoverable,
 			expect: safefs.Expect{ID: id, Size: st.Size, MtimeNsec: st.Mtim.Nano()}}
 	}
 	s.add(*c)

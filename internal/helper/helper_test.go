@@ -368,3 +368,161 @@ func treeState(t *testing.T, root string) string {
 	}
 	return b.String()
 }
+
+func TestManualSelectionIsAuthorizedByTheHelpersOwnConfiguration(t *testing.T) {
+	e := newHenv(t)
+	recent := e.file("app.log.1", 2)
+	safe := e.file("app.log.2.gz", 90)
+
+	// Configuration off: recent files aren't even listed, and confirmations are refused outright.
+	scan := jobID(10)
+	e.submit(Request{Version: 1, JobID: scan, Op: OpScan})
+	e.run()
+	for _, c := range e.result(scan).Scan.Candidates {
+		if c.ManuallySelectable || c.Resource == recent {
+			t.Fatalf("listed without allow_manual_selection: %+v", c)
+		}
+	}
+	forged := jobID(11)
+	e.submit(Request{Version: 1, JobID: forged, Op: OpCleanup, ScanID: scan, Categories: []string{"logs"}, Items: []string{"0123456789ab"}, ConfirmReview: true})
+	e.run()
+	if r := e.result(forged); r.State != StateFailed || !strings.Contains(r.Error, "allow_manual_selection") {
+		t.Fatalf("confirmation accepted while disabled: %+v", r)
+	}
+
+	// Configuration on: the item is offered with its risk, and deleted only when selected and confirmed.
+	e.p.Cfg.RemoteCleanup.AllowManualSelection = true
+	scan = jobID(12)
+	e.submit(Request{Version: 1, JobID: scan, Op: OpScan})
+	e.run()
+	var id string
+	for _, c := range e.result(scan).Scan.Candidates {
+		if c.Resource == recent {
+			if !c.ManuallySelectable || c.Risk != "caution" || c.Classification != "REVIEW_REQUIRED" {
+				t.Fatalf("recent file view: %+v", c)
+			}
+			id = c.ID
+		}
+	}
+	if id == "" {
+		t.Fatal("recent file not offered")
+	}
+	run := jobID(13)
+	e.submit(Request{Version: 1, JobID: run, Op: OpCleanup, ScanID: scan, Categories: []string{"logs"}, Items: []string{id}, ConfirmReview: true})
+	e.run()
+	r := e.result(run)
+	if r.State != StateCompleted || r.Run.Deleted != 1 || exists(recent) || !exists(safe) {
+		t.Fatalf("manual run: %+v %+v", r, r.Run)
+	}
+}
+
+func TestManualSelectionRequestShape(t *testing.T) {
+	base := Request{Version: 1, JobID: jobID(1), Op: OpCleanup, ScanID: jobID(2), Categories: []string{"logs"}}
+	bad := map[string]func(r *Request){
+		"path instead of id": func(r *Request) { r.Items = []string{"/etc/passwd"} },
+		"duplicate id":       func(r *Request) { r.Items = []string{"0123456789ab", "0123456789ab"} },
+		"too many": func(r *Request) {
+			for i := 0; i <= MaxSelectedItems; i++ {
+				r.Items = append(r.Items, fmt.Sprintf("%012x", i))
+			}
+		},
+		"confirmation without ids": func(r *Request) { r.ConfirmReview = true },
+		"high risk without review": func(r *Request) { r.Items = []string{"0123456789ab"}; r.ConfirmHighRisk = true },
+		"scan with items":          func(r *Request) { r.Op, r.ScanID, r.Categories, r.Items = OpScan, "", nil, []string{"0123456789ab"} },
+	}
+	for name, mutate := range bad {
+		r := base
+		mutate(&r)
+		if r.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	ok := base
+	ok.Items, ok.ConfirmReview, ok.ConfirmHighRisk = []string{"0123456789ab"}, true, true
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Withdrawing a request and the helper taking it are exclusive: a withdrawn request never runs, and a request the
+// helper already took can't be withdrawn (its result will appear).
+func TestWithdrawAndClaimAreExclusive(t *testing.T) {
+	e := newHenv(t)
+	cl := &Client{Dirs: e.p.Dirs}
+	a, b := jobID(71), jobID(72)
+	if err := cl.Submit(&Request{Version: 1, Op: OpScan, JobID: a}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cl.Withdraw(a); !ok || err != nil {
+		t.Fatalf("withdraw queued: %v %v", ok, err)
+	}
+	e.run()
+	if exists(filepath.Join(e.p.Dirs.Out(), a+".json")) {
+		t.Fatal("a withdrawn request ran")
+	}
+	if err := cl.Submit(&Request{Version: 1, Op: OpScan, JobID: b}); err != nil {
+		t.Fatal(err)
+	}
+	e.run()
+	if ok, _ := cl.Withdraw(b); ok {
+		t.Fatal("a request the helper already took was reported withdrawn")
+	}
+	if r := e.result(b); r.State != StateCompleted {
+		t.Fatalf("taken request: %+v", r)
+	}
+	if names, _ := os.ReadDir(e.p.Dirs.Requests()); len(names) != 0 {
+		t.Fatalf("spool not empty: %v", names)
+	}
+}
+
+func TestRotationIsGatedAndAPreviewIsUsedOnce(t *testing.T) {
+	e := newHenv(t)
+	e.p.NewRotationEnv = func(c *config.Config, journal bool) *cleanup.RotationEnv {
+		env := cleanup.NewRotationEnv(c, journal)
+		env.ProcRoot = e.proc
+		env.NginxPidFiles = []string{filepath.Join(e.root, "none.pid")}
+		env.LookPath = func(string) (string, error) { return "", errors.New("not installed") }
+		env.Signal = nil
+		return env
+	}
+	// Disabled in the configuration: refused before anything is inspected.
+	off := jobID(1)
+	e.submit(Request{Version: 1, JobID: off, Op: OpRotatePreview})
+	e.run()
+	if r := e.result(off); r.State != StateFailed || !strings.Contains(r.Error, "allow_log_rotation") {
+		t.Fatalf("disabled: %+v", r)
+	}
+	e.p.Cfg.RemoteCleanup.AllowLogRotation = true
+	prev := jobID(2)
+	e.submit(Request{Version: 1, JobID: prev, Op: OpRotatePreview})
+	e.run()
+	r := e.result(prev)
+	if r.State != StateCompleted || r.Rotation == nil || len(r.Rotation.Services) < 3 || len(r.Rotation.Actions) != 0 {
+		t.Fatalf("preview: %+v %+v", r, r.Rotation)
+	}
+	// Without the confirmation, with categories or with a path-like id: rejected by validation.
+	for i, bad := range []string{
+		`{"version":1,"job_id":"` + jobID(3) + `","op":"rotate","scan_id":"` + prev + `"}`,
+		`{"version":1,"job_id":"` + jobID(4) + `","op":"rotate","scan_id":"` + prev + `","confirm_rotate":true,"categories":["logs"]}`,
+		`{"version":1,"job_id":"` + jobID(5) + `","op":"rotate","scan_id":"../x","confirm_rotate":true}`,
+		`{"version":1,"job_id":"` + jobID(6) + `","op":"cleanup","scan_id":"` + prev + `","categories":["logs"],"confirm_rotate":true}`,
+	} {
+		e.submitRaw(jobID(3+i), bad)
+		e.run()
+		if r := e.result(jobID(3 + i)); r.State != StateFailed || !strings.Contains(r.Error, "invalid request") {
+			t.Errorf("case %d accepted: %+v", i, r)
+		}
+	}
+	run := jobID(10)
+	e.submit(Request{Version: 1, JobID: run, Op: OpRotate, ScanID: prev, ConfirmRotate: true})
+	e.run()
+	if r := e.result(run); r.State != StateCompleted || r.RotationRun == nil {
+		t.Fatalf("rotate: %+v", r)
+	}
+	again := jobID(11)
+	e.submit(Request{Version: 1, JobID: again, Op: OpRotate, ScanID: prev, ConfirmRotate: true})
+	e.run()
+	if r := e.result(again); r.State != StateFailed || !strings.Contains(r.Error, "already used") {
+		t.Fatalf("a preview was used twice: %+v", r)
+	}
+}

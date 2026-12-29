@@ -73,10 +73,26 @@ type Candidate struct {
 }
 
 type fileRef struct {
-	scopeRoot string
-	scopeID   safefs.FileID
-	rel       string
-	expect    safefs.Expect
+	scopeRoot   string
+	scopeID     safefs.FileID
+	rel         string
+	expect      safefs.Expect
+	recoverable int64 // allocated bytes, what deleting this file would free
+}
+
+// Risk of a planned item, for the advanced manual selection of a paired desktop.
+const (
+	RiskSafe    = "safe"    // SAFE_TO_CLEAN
+	RiskCaution = "caution" // REVIEW_REQUIRED, for example a file still inside its retention period
+	RiskHigh    = "high"    // REVIEW_REQUIRED security record (authentication or audit log)
+)
+
+// ReviewRisk is the risk of a REVIEW_REQUIRED file candidate that may be selected by hand.
+func ReviewRisk(c *Candidate) string {
+	if c.HasFlag(FlagSecurityLog) {
+		return RiskHigh
+	}
+	return RiskCaution
 }
 
 func (c *Candidate) flag(f string) {

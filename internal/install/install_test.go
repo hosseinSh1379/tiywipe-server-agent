@@ -224,3 +224,112 @@ func TestServiceUnitIsLoopbackOnly(t *testing.T) {
 		t.Error("allow_non_loopback keeps the loopback filter (the API would be unreachable)")
 	}
 }
+
+func TestEnableLocalAPIOnlyChangesANewConfiguration(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(t.TempDir(), "tidywipe")
+	os.WriteFile(exe, []byte("#!/bin/true\n"), 0o755)
+	o := Options{Root: root, Exe: exe, EnableLocalAPI: true, Run: func(string, ...string) error { return nil }}
+	p, err := Install(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, ConfigDir, "config.yaml")
+	c, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.LocalAPI.Enabled || c.LocalAPI.Listen != "127.0.0.1:7443" || c.LocalAPI.AllowNonLoopback || c.RemoteCleanup.Enabled {
+		t.Fatalf("local API config: %+v %+v", c.LocalAPI, c.RemoteCleanup)
+	}
+	if !strings.Contains(strings.Join(p.Steps, "\n"), "local API enabled on loopback") {
+		t.Fatalf("plan: %v", p.Steps)
+	}
+	// Everything else is the default configuration.
+	c.Path, c.LocalAPI.Enabled = "", false
+	a, _ := yaml.Marshal(c)
+	b, _ := yaml.Marshal(config.Defaults())
+	if string(a) != string(b) {
+		t.Fatal("--enable-local-api changed more than local_api.enabled")
+	}
+	// An existing configuration is kept byte for byte.
+	custom := []byte("# mine\n")
+	os.WriteFile(cfgPath, custom, 0o640)
+	if p, err = Install(o); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(cfgPath); string(got) != string(custom) {
+		t.Fatal("existing configuration changed")
+	}
+	if !strings.Contains(strings.Join(p.Steps, "\n"), "local_api.enabled is left as it is") {
+		t.Fatalf("plan: %v", p.Steps)
+	}
+	if _, err := withLocalAPIEnabled("no such line"); err == nil {
+		t.Fatal("edited a template without the expected line")
+	}
+}
+
+// A changed remote_cleanup section is applied by reinstalling: an installed helper's units are regenerated even
+// without --enable-remote-cleanup (the desktop's Repair/Update), and HelperSandboxCurrent tells the helper whether
+// its sandbox matches the configuration it is about to act on.
+func TestReinstallRegeneratesAnInstalledHelperSandbox(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(t.TempDir(), "tidywipe")
+	os.WriteFile(exe, []byte("#!/bin/true\n"), 0o755)
+	noop := func(string, ...string) error { return nil }
+	if _, err := Install(Options{Root: root, Exe: exe, EnableRemoteCleanup: true, Run: noop}); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, ConfigDir, "config.yaml")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := HelperSandboxCurrent(root, cfg); err != nil || !ok {
+		t.Fatalf("fresh install: current=%v err=%v", ok, err)
+	}
+	// The administrator allows logs: the installed sandbox no longer matches.
+	cfg.RemoteCleanup.Enabled = true
+	cfg.RemoteCleanup.AllowedCategories = []string{"logs"}
+	if ok, _ := HelperSandboxCurrent(root, cfg); ok {
+		t.Fatal("a sandbox generated for another remote_cleanup section must not count as current")
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if err := os.WriteFile(cfgPath, []byte(strings.Replace(string(raw), "allowed_categories: []", "allowed_categories: [logs]", 1)), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Install(Options{Root: root, Exe: exe, Run: noop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := HelperSandboxCurrent(root, reloaded); err != nil || !ok {
+		t.Fatalf("after reinstall: current=%v err=%v\nsteps: %v", ok, err, p.Steps)
+	}
+	svc, _ := os.ReadFile(filepath.Join(root, UnitDir, HelperService))
+	if !strings.Contains(string(svc), " -/var/log\n") {
+		t.Errorf("logs scope not writable after reinstall:\n%s", svc)
+	}
+	// No helper installed: a plain install still doesn't add one.
+	root2 := t.TempDir()
+	if _, err := Install(Options{Root: root2, Exe: exe, Run: noop}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(root2, UnitDir, HelperService)); err == nil {
+		t.Error("a plain install must not add the helper")
+	}
+}
+
+// A desktop that scans and cleans in quick succession starts the helper several times within seconds; systemd's
+// default start limit (5 in 10 s) left later requests unprocessed.
+func TestHelperUnitAllowsFrequentStarts(t *testing.T) {
+	c := config.Defaults()
+	svc, _ := HelperUnits(c)
+	unit := svc[:strings.Index(svc, "[Service]")]
+	if !strings.Contains(unit, "StartLimitIntervalSec=60\n") || !strings.Contains(unit, "StartLimitBurst=60\n") {
+		t.Fatalf("start limits missing from [Unit]:\n%s", unit)
+	}
+}

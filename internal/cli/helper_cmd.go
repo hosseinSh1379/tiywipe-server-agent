@@ -53,6 +53,12 @@ func (a *App) helperRun(dir string) int {
 			refuse = err
 		}
 	}
+	if refuse == nil && os.Geteuid() == 0 {
+		if ok, err := install.HelperSandboxCurrent("/", cfg); err != nil || !ok {
+			refuse = fail(ExitConfig, "the remote_cleanup settings changed since the helper was installed, so its sandbox doesn't match them; "+
+				"apply them with: sudo tidywipe agent install --enable-remote-cleanup (or Repair from the TidyWipe desktop)")
+		}
+	}
 	dirs := helper.Dirs{Base: base}
 	if err := helper.Init(dirs, outGID); err != nil {
 		return a.handle(fmt.Errorf("helper directory: %w", err))

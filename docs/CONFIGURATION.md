@@ -42,6 +42,11 @@ not change it.
 
 See the README's section on the SSH tunnel and [API.md](API.md).
 
+Installing never changes an existing configuration, except on request: `sudo ./install.sh --enable-local-api-in-config`
+(or `sudo tidywipe agent install --enable-local-api-in-config`, or the desktop's Update or Repair with "Also turn the
+local API on in the existing configuration") sets `local_api.enabled: true` and nothing else. The previous file is kept
+as `config.yaml.bak-<time>`.
+
 ## `disk` and `memory`
 
 Health thresholds in percent. Each `warning_percent` must be lower than the matching `critical_percent`.
@@ -106,6 +111,24 @@ A directory listed under a category must be:
 Files below a scope are still checked individually. Names that look like keys, secrets, databases, backups or
 archives are `PROTECTED`, and so is anything below `protected_paths`.
 
+## `cleanup.service_logs` (1.2.0)
+
+Logs that a running service keeps open. They are never deleted or truncated while open; with
+`remote_cleanup.allow_log_rotation` they are rotated with the service's own mechanism (docs/API.md).
+
+| Key | Default | Allowed | Meaning |
+|---|---|---|---|
+| `enabled` | `true` | | |
+| `nginx_directories` | `[/var/log/nginx]` | valid scopes | where active nginx logs may be renamed and the rotated copies compressed |
+| `postgresql_directories` | `[/var/lib/pgsql/data/log]` | valid scopes | PostgreSQL logging-collector directories whose inactive files may be cleaned (`/var/lib/postgresql` is protected) |
+| `retention_days` | `30` | 1–3650 | inactive PostgreSQL logs this old are deleted; younger ones are compressed |
+| `min_rotate_mb` | `50` | ≥ 1 | an active nginx log is rotated from this size |
+
+With `allow_log_rotation` on, these directories are added to the helper's writable paths. `sudo tidywipe config set`
+(or the desktop's Agent settings tab) regenerates the helper's sandbox itself; after editing the file by hand, apply it
+with `sudo tidywipe agent install --enable-remote-cleanup` (or Repair from the desktop). No capability is added.
+All five keys and `remote_cleanup.allow_log_rotation` can be changed with `config set`.
+
 ## `analysis`
 
 | Key | Default | Allowed | Meaning |
@@ -124,8 +147,21 @@ Scans and cleanups requested by a paired client through the local API. Off by de
 | `enabled` | `false` | | accept remote scan and cleanup requests (also needs `local_api.enabled` and `agent install --enable-remote-cleanup`) |
 | `allowed_categories` | `[]` | cleanable, enabled categories | the only categories that may ever be cleaned remotely; empty with `enabled: true` means scan and preview only |
 | `max_scan_age_minutes` | `30` | 5–120 | a cleanup must follow a scan at most this old |
+| `allow_manual_selection` | `false` | | let a client delete individual `REVIEW_REQUIRED` files it names by candidate id, after typed confirmations (1.1.0) |
+| `allow_log_rotation` | `false` | | let a client run "Safely rotate and clean logs" after confirming a preview (1.2.0, see `cleanup.service_logs` and docs/API.md) |
 
-A remote request can name only a scan id and categories. The root helper re-applies every rule of this file.
+A remote request can name only a scan id, categories and, with `allow_manual_selection`, candidate ids of that scan.
+The root helper re-applies every rule of this file. With `allow_manual_selection` on, scans also list recent rotated
+logs, temporary files and crash data as review items with a risk level; recent authentication and audit logs are
+`high` risk. They are never cleaned by category.
+
+The helper's systemd sandbox can write only the scopes of `allowed_categories`, and it is generated when the agent is
+installed. After changing this section, apply it with `sudo tidywipe agent install --enable-remote-cleanup` (or Repair
+from the TidyWipe desktop) and restart the agent. Until then the helper refuses every request with a message saying so.
+
+`sudo tidywipe config set` (and the desktop's Agent settings tab, which uses it) regenerates an installed helper's
+sandbox and restarts the agent itself, so no further step is needed after a change made that way. It never installs the
+helper: that remains `agent install --enable-remote-cleanup`.
 
 ## Keys from 0.x
 

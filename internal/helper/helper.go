@@ -5,6 +5,8 @@
 //
 //	scan     run the read-only scan, store its SAFE_TO_CLEAN items as a plan (root-only), report the results
 //	cleanup  execute a stored, fresh plan for selected categories (cleanup.ExecutePlan), report the outcome
+//	rotate_preview  read-only: which service logs can be rotated (cleanup.PlanRotation), stored like a scan
+//	rotate          execute a stored, fresh rotation preview (cleanup.ExecuteRotation), with remote_cleanup.allow_log_rotation
 //
 // Privilege boundary:
 //   - The agent (serving the local API to a paired desktop) communicates only by creating small JSON request files in a root-owned spool directory
@@ -50,6 +52,9 @@ const DefaultBase = "/var/lib/tidywipe-helper"
 const (
 	OpScan    = "scan"
 	OpCleanup = "cleanup"
+	// OpRotatePreview and OpRotate: "Safely rotate and clean logs" (remote_cleanup.allow_log_rotation).
+	OpRotatePreview = "rotate_preview"
+	OpRotate        = "rotate"
 
 	StateCompleted = "completed"
 	StateFailed    = "failed"
@@ -59,12 +64,16 @@ const (
 	maxRequestsPerRun = 50
 	// MaxCandidateViews bounds the candidates listed in a scan report (all are counted in the totals).
 	MaxCandidateViews = 500
-	maxOutcomeViews   = 500
-	outRetention      = 24 * time.Hour
+	// MaxSelectedItems bounds an advanced manual selection (it also keeps the request inside the local API's 4 KiB
+	// body limit: 200 ids of 12 hex characters).
+	MaxSelectedItems = 200
+	maxOutcomeViews  = 500
+	outRetention     = 24 * time.Hour
 )
 
 var (
 	jobIDRe   = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	itemIDRe  = regexp.MustCompile(`^[0-9a-f]{12}$`)
 	reqNameRe = regexp.MustCompile(`^req-[0-9]{1,20}-([0-9a-f]{32})\.json$`)
 	cancelRe  = regexp.MustCompile(`^cancel-([0-9a-f]{32})$`)
 )
@@ -83,6 +92,12 @@ type Request struct {
 	Op         string   `json:"op"`
 	Categories []string `json:"categories,omitempty"`
 	ScanID     string   `json:"scan_id,omitempty"`
+	// Items: candidate ids of the stored scan selected one by one (advanced manual cleanup). Never paths.
+	Items           []string `json:"items,omitempty"`
+	ConfirmReview   bool     `json:"confirm_review,omitempty"`
+	ConfirmHighRisk bool     `json:"confirm_high_risk,omitempty"`
+	// ConfirmRotate: the user confirmed the rotation preview named by ScanID.
+	ConfirmRotate bool `json:"confirm_rotate,omitempty"`
 }
 
 // Validate checks the request's shape (the processor checks it against the configuration).
@@ -93,10 +108,23 @@ func (r *Request) Validate() error {
 	if !jobIDRe.MatchString(r.JobID) {
 		return errors.New("invalid job id")
 	}
+	if r.ConfirmRotate && r.Op != OpRotate {
+		return errors.New("only a rotation takes the rotation confirmation")
+	}
 	switch r.Op {
-	case OpScan:
-		if len(r.Categories) != 0 || r.ScanID != "" {
-			return errors.New("a scan takes no categories or scan id")
+	case OpScan, OpRotatePreview:
+		if len(r.Categories) != 0 || r.ScanID != "" || len(r.Items) != 0 || r.ConfirmReview || r.ConfirmHighRisk {
+			return errors.New("a scan takes no categories, scan id, items or confirmations")
+		}
+	case OpRotate:
+		if !jobIDRe.MatchString(r.ScanID) {
+			return errors.New("invalid preview id")
+		}
+		if len(r.Categories) != 0 || len(r.Items) != 0 || r.ConfirmReview || r.ConfirmHighRisk {
+			return errors.New("a rotation takes only a preview id and its confirmation")
+		}
+		if !r.ConfirmRotate {
+			return errors.New("a rotation needs the rotation confirmation")
 		}
 	case OpCleanup:
 		if !jobIDRe.MatchString(r.ScanID) {
@@ -109,6 +137,22 @@ func (r *Request) Validate() error {
 			if !slices.Contains(config.CleanableCategories, c) {
 				return fmt.Errorf("unknown category %q", c)
 			}
+		}
+		if len(r.Items) > MaxSelectedItems {
+			return fmt.Errorf("at most %d items can be selected", MaxSelectedItems)
+		}
+		seen := map[string]bool{}
+		for _, id := range r.Items {
+			if !itemIDRe.MatchString(id) || seen[id] {
+				return errors.New("invalid item selection")
+			}
+			seen[id] = true
+		}
+		if (r.ConfirmReview || r.ConfirmHighRisk) && len(r.Items) == 0 {
+			return errors.New("review confirmations need an item selection")
+		}
+		if r.ConfirmHighRisk && !r.ConfirmReview {
+			return errors.New("the high-risk confirmation needs the review confirmation")
 		}
 	default:
 		return fmt.Errorf("unknown operation %q", r.Op)
@@ -136,6 +180,9 @@ type Response struct {
 	FinishedAt time.Time   `json:"finished_at"`
 	Scan       *ScanReport `json:"scan,omitempty"`
 	Run        *RunReport  `json:"run,omitempty"`
+	// Rotation is the preview of a rotate_preview job, RotationRun the outcome of a rotate job.
+	Rotation    *cleanup.RotationPlan   `json:"rotation,omitempty"`
+	RotationRun *cleanup.RotationResult `json:"rotation_run,omitempty"`
 }
 
 // ScanReport is what a remote scan shows.
@@ -165,6 +212,10 @@ type CandidateView struct {
 	RecoverableBytes int64    `json:"recoverable_bytes"`
 	AgeDays          int      `json:"age_days"`
 	Protection       []string `json:"protection,omitempty"`
+	// ManuallySelectable marks REVIEW_REQUIRED files of the stored plan that the desktop may select one by one
+	// (only when remote_cleanup.allow_manual_selection is on); Risk is "caution" or "high" for them.
+	ManuallySelectable bool   `json:"manually_selectable,omitempty"`
+	Risk               string `json:"risk,omitempty"`
 }
 
 // RunReport is the outcome of a remote cleanup.
@@ -184,8 +235,10 @@ type Processor struct {
 	Dirs       Dirs
 	Cfg        *config.Config
 	NewScanner func(*config.Config) *cleanup.Scanner
-	Audit      cleanup.Auditor // the agent's history (tidywipe history, cleanup reports)
-	LockPath   string
+	// NewRotationEnv builds the log-rotation environment (nil: cleanup.NewRotationEnv).
+	NewRotationEnv func(cfg *config.Config, journalAllowed bool) *cleanup.RotationEnv
+	Audit          cleanup.Auditor // the agent's history (tidywipe history, cleanup reports)
+	LockPath       string
 	// RequestUID is the required owner of request files (the agent's uid); -1 accepts any owner (tests only).
 	RequestUID int
 	// OutGID is the group given to output files (the agent's group); -1 leaves it unchanged.
@@ -341,8 +394,14 @@ func (p *Processor) readRequest(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer unix.Close(dfd)
-	fd, err := unix.Openat(dfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	defer unix.Unlinkat(dfd, name, 0) // a request is consumed whether or not it is valid
+	// Claim the request by renaming it: atomic against the agent withdrawing a request the helper took too long to
+	// pick up (Client.Withdraw), so exactly one of them wins and a withdrawn job never runs.
+	claimed := ".t-" + name
+	if err := unix.Renameat(dfd, name, dfd, claimed); err != nil {
+		return nil, fmt.Errorf("claim: %w", err)
+	}
+	fd, err := unix.Openat(dfd, claimed, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	defer unix.Unlinkat(dfd, claimed, 0) // a request is consumed whether or not it is valid
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
@@ -445,13 +504,102 @@ func (p *Processor) handle(ctx context.Context, name string) {
 				return
 			}
 		}
+		if (req.ConfirmReview || req.ConfirmHighRisk) && !rc.AllowManualSelection {
+			fail("manual selection of review items is disabled on this server (remote_cleanup.allow_manual_selection)")
+			return
+		}
 		p.cleanup(ctx, &req, resp)
+	case OpRotatePreview, OpRotate:
+		if !rc.AllowLogRotation {
+			fail("log rotation is disabled on this server (remote_cleanup.allow_log_rotation)")
+			return
+		}
+		if req.Op == OpRotatePreview {
+			p.rotatePreview(ctx, &req, resp)
+		} else {
+			p.rotate(ctx, &req, resp)
+		}
 	}
+}
+
+func (p *Processor) rotationEnv() *cleanup.RotationEnv {
+	journal := p.Cfg.CategoryEnabled("journal") && slices.Contains(p.Cfg.RemoteCleanup.AllowedCategories, "journal")
+	if p.NewRotationEnv != nil {
+		return p.NewRotationEnv(p.Cfg, journal)
+	}
+	return cleanup.NewRotationEnv(p.Cfg, journal)
+}
+
+func (p *Processor) rotatePreview(ctx context.Context, req *Request, resp *Response) {
+	p.writeProgress(&Progress{JobID: req.JobID, Phase: "checking services", UpdatedAt: p.now().UTC()})
+	plan := cleanup.PlanRotation(ctx, p.rotationEnv(), req.JobID)
+	plan.CreatedAt = p.now().UTC()
+	data, err := json.Marshal(plan)
+	if err == nil {
+		err = writeAtomic(filepath.Join(p.Dirs.Private(), "scans"), "rotation-"+req.JobID+".json", data, 0o600, -1)
+	}
+	if err != nil {
+		resp.State, resp.Error, resp.FinishedAt = StateFailed, "storing the preview: "+err.Error(), p.now().UTC()
+		p.writeResponse(resp)
+		return
+	}
+	resp.Rotation = plan
+	resp.State, resp.FinishedAt = StateCompleted, p.now().UTC()
+	p.writeResponse(resp)
+}
+
+// takeRotation loads a stored rotation preview, checks its age and deletes it (used at most once).
+func (p *Processor) takeRotation(id string) (*cleanup.RotationPlan, error) {
+	path := filepath.Join(p.Dirs.Private(), "scans", "rotation-"+id+".json")
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("the preview is unknown, expired or was already used; check the logs again")
+		}
+		return nil, err
+	}
+	defer f.Close()
+	_ = os.Remove(path)
+	var plan cleanup.RotationPlan
+	if err := json.NewDecoder(io.LimitReader(f, 16<<20)).Decode(&plan); err != nil {
+		return nil, fmt.Errorf("stored preview is unreadable: %w", err)
+	}
+	if plan.PreviewID != id {
+		return nil, errors.New("stored preview does not match the request")
+	}
+	maxAge := time.Duration(p.Cfg.RemoteCleanup.MaxScanAgeMinutes) * time.Minute
+	if age := p.now().Sub(plan.CreatedAt); age > maxAge || age < -time.Minute {
+		return nil, fmt.Errorf("the preview is older than %d minutes; check the logs again", p.Cfg.RemoteCleanup.MaxScanAgeMinutes)
+	}
+	return &plan, nil
+}
+
+func (p *Processor) rotate(ctx context.Context, req *Request, resp *Response) {
+	plan, err := p.takeRotation(req.ScanID)
+	if err != nil {
+		resp.State, resp.Error, resp.FinishedAt = StateFailed, err.Error(), p.now().UTC()
+		p.writeResponse(resp)
+		return
+	}
+	p.writeProgress(&Progress{JobID: req.JobID, Phase: "rotating", Total: len(plan.Actions), UpdatedAt: p.now().UTC()})
+	res, err := cleanup.ExecuteRotation(ctx, p.rotationEnv(), p.Audit, p.LockPath, plan, req.JobID)
+	if err != nil && res == nil {
+		resp.State, resp.Error, resp.FinishedAt = StateFailed, err.Error(), p.now().UTC()
+		p.writeResponse(resp)
+		return
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	resp.RotationRun = res
+	resp.State, resp.FinishedAt = StateCompleted, p.now().UTC()
+	p.writeResponse(resp)
 }
 
 func (p *Processor) scan(ctx context.Context, req *Request, resp *Response) {
 	p.writeProgress(&Progress{JobID: req.JobID, Phase: "scanning", UpdatedAt: p.now().UTC()})
 	s := p.NewScanner(p.Cfg)
+	s.IncludeRecent = p.Cfg.RemoteCleanup.AllowManualSelection
 	others := 0
 	s.Keep = func(c *cleanup.Candidate) bool {
 		if c.Classification == cleanup.Safe {
@@ -472,12 +620,22 @@ func (p *Processor) scan(ctx context.Context, req *Request, resp *Response) {
 		p.writeResponse(resp)
 		return
 	}
-	resp.Scan = p.report(res, len(plan.Items))
+	resp.Scan = p.report(res, plan)
 	resp.State, resp.FinishedAt = StateCompleted, p.now().UTC()
 	p.writeResponse(resp)
 }
 
-func (p *Processor) report(res *cleanup.ScanResult, safeItems int) *ScanReport {
+func (p *Processor) report(res *cleanup.ScanResult, plan *cleanup.Plan) *ScanReport {
+	safeItems := 0
+	manual := map[string]string{}
+	for i := range plan.Items {
+		if it := &plan.Items[i]; it.Manual() {
+			manual[it.CandidateID] = it.Risk
+		} else {
+			safeItems++
+		}
+	}
+	allowManual := p.Cfg.RemoteCleanup.AllowManualSelection
 	r := &ScanReport{RecoverableBytes: res.RecoverableBytes, ReviewBytes: res.ReviewBytes, Totals: map[string]int{},
 		Categories: res.Categories, AllowedCategories: p.Cfg.RemoteCleanup.AllowedCategories, SafeItems: safeItems,
 		OpenIndexComplete: res.OpenIndexComplete, Truncated: res.Truncated, Warnings: res.Warnings}
@@ -504,6 +662,11 @@ func (p *Processor) report(res *cleanup.ScanResult, safeItems int) *ScanReport {
 		v := CandidateView{ID: c.ID, Category: c.Category, Classification: string(c.Classification), Reason: c.Reason, Method: c.Method,
 			SizeBytes: c.SizeBytes, RecoverableBytes: c.RecoverableBytes, AgeDays: c.AgeDays, Protection: c.Protection,
 			Resource: c.Resource} // paths go only to the owner's paired desktop (local API), never to a third party
+		if risk, ok := manual[c.ID]; ok && allowManual {
+			v.ManuallySelectable, v.Risk = true, risk
+		} else if c.Classification == cleanup.Safe {
+			v.Risk = cleanup.RiskSafe
+		}
 		r.Candidates = append(r.Candidates, v)
 	}
 	r.Omitted = total - len(r.Candidates)
@@ -522,6 +685,8 @@ func (p *Processor) cleanup(ctx context.Context, req *Request, resp *Response) {
 	last := time.Time{}
 	run, err := cleanup.ExecutePlan(ctx, s, p.Audit, p.LockPath, plan, cleanup.PlanOptions{
 		Trigger: "remote", Categories: req.Categories, RunID: req.JobID,
+		Items: req.Items, AllowManual: p.Cfg.RemoteCleanup.AllowManualSelection,
+		ConfirmReview: req.ConfirmReview, ConfirmHighRisk: req.ConfirmHighRisk,
 		ShouldStop: func() bool { return p.cancelRequested(req.JobID) },
 		Progress: func(done, total int, o cleanup.Outcome) {
 			if now := p.now(); now.Sub(last) >= time.Second || done == total {

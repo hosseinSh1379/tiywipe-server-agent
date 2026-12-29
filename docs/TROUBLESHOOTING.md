@@ -52,11 +52,13 @@ debug level, because they are expected whenever an unpaired client tries to conn
 
 | Symptom | Cause and fix |
 |---|---|
-| Nothing listens on 7443 | `local_api.enabled` is false, or the service wasn't restarted. Check `sudo ss -tlnp \| grep 7443`. |
+| Nothing listens on 7443 | `local_api.enabled` is false, or the service wasn't restarted. Check `sudo ss -tlnp \| grep 7443`. To turn it on without editing the file by hand: `sudo ./install.sh --enable-local-api-in-config` from the release, or Update/Repair in the desktop with "Also turn the local API on in the existing configuration". |
+| `--enable-local-api-in-config: … nothing was changed` | The configuration couldn't be edited safely (see the reason). Set `local_api.enabled: true` by hand, then `sudo systemctl restart tidywipe-agent`. |
 | `… is not a loopback address` | Use `127.0.0.1` and an SSH port forward. `allow_non_loopback: true` exists for special setups only. |
 | The client's connection is reset during the TLS handshake | The client isn't paired (`sudo tidywipe clients list`), its certificate expired, or it isn't using TLS 1.3. |
 | `403` for every request | The request has an `Origin` header. Browsers are refused by design. |
 | `cleanup_disabled` from `POST /v1/cleanup/run` | `remote_cleanup.enabled` is false, or the category isn't in `remote_cleanup.allowed_categories`. |
+| `the remote_cleanup settings changed since the helper was installed` | The helper's sandbox was generated for another `remote_cleanup` section. Run `sudo tidywipe agent install --enable-remote-cleanup` (or Repair from the desktop), then `sudo systemctl restart tidywipe-agent`. |
 | `helper_not_installed` | Install the helper: `sudo tidywipe agent install --enable-remote-cleanup`. |
 | Cleanup job fails with `the scan is older than N minutes` | Run a new remote scan; a cleanup must follow a scan within `remote_cleanup.max_scan_age_minutes`. |
 | The desktop reports a changed agent certificate | The agent's identity was recreated (for example after `uninstall --purge`). Compare `sudo tidywipe api fingerprint` before trusting the new certificate. |

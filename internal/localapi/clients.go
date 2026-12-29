@@ -126,12 +126,16 @@ func AddClient(path, name, fingerprint string, now time.Time) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The certificate first: re-pairing the same desktop (a repair or update from the desktop) must say so, not report
+	// a name clash with its own entry.
+	for _, c := range list {
+		if c.Fingerprint == fp {
+			return nil, fmt.Errorf("this certificate is already paired as %q", c.Name)
+		}
+	}
 	for _, c := range list {
 		if c.Name == name {
 			return nil, fmt.Errorf("a desktop named %q is already paired", name)
-		}
-		if c.Fingerprint == fp {
-			return nil, fmt.Errorf("this certificate is already paired as %q", c.Name)
 		}
 	}
 	cl := Client{Name: name, Fingerprint: fp, AddedAt: now.UTC().Truncate(time.Second)}

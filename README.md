@@ -108,6 +108,8 @@ Two optional parts are off by default and need a flag **and** a configuration ch
 |---|---|---|
 | `--enable-auto-cleanup` | a daily root timer running `tidywipe cleanup --automatic` | `cleanup.automatic: true` and `cleanup.automatic_categories` |
 | `--enable-remote-cleanup` | the root helper (`tidywipe-helper.path` / `.service`) for cleanup requested by a paired desktop | `local_api.enabled`, `remote_cleanup.enabled` and `remote_cleanup.allowed_categories` |
+| `--enable-local-api` | nothing extra; a **newly written** configuration gets `local_api.enabled: true` (an existing one is never changed) | — |
+| `--enable-local-api-in-config` | nothing extra; sets `local_api.enabled: true` in an **existing** configuration (update, repair). Only that value changes, the previous file is kept as `config.yaml.bak-<time>`, and if the file can't be edited safely nothing is installed or changed | — |
 
 More detail: [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -219,7 +221,7 @@ Don't do that on an Internet-facing interface; use the SSH tunnel.
 
 ## 7. Desktop integration
 
-The [TidyWipe](https://tidywipe.online) desktop app manages servers **directly over SSH/SFTP** from your computer.
+The [TidyWipe](https://tidywipe.app) desktop app manages servers **directly over SSH/SFTP** from your computer.
 No TidyWipe service sits in between, and server data never passes through TidyWipe infrastructure. **The agent is
 optional:** without it the desktop still shows an overview, a storage report and a cleanup preview over SSH. With
 it, the desktop also gets the agent's metric history and deeper analysis.
@@ -235,6 +237,53 @@ To connect the desktop to the agent:
    choose **Connect to agent** again.
 
 The desktop's private key never leaves your computer, and the agent's never leaves the server.
+
+### Installing from the desktop
+
+The desktop can also install, update, repair or remove the agent for you (**Servers → your server → Overview →
+Server agent → Install agent**). It uses the SSH connection you opened, whose host key you verified:
+
+1. You confirm that you own or administer the server; the desktop then runs a read-only system check (OS,
+   architecture, systemd, sudo, free space, installed version).
+2. It shows the package version and SHA-256, the files it will write, the rights it needs and the exact commands, in
+   order. Steps that need root are marked, and you allow them separately. A sudo password, if one is needed, is sent
+   only on the standard input of those commands, never stored and never shown in the log.
+3. It uploads the release archive bundled with the desktop into a new private folder in your home directory,
+   checks its SHA-256 on the server, checks `SHA256SUMS` inside it, runs `install.sh` (with `--enable-local-api`,
+   and `--enable-remote-cleanup` if you chose it), pairs the desktop and removes the folder.
+4. It reads the agent's certificate fingerprint over the same SSH connection, pins it and connects to the agent to
+   verify the installation.
+
+Nothing about the server, and no password or key, is sent to TidyWipe. The archive's authenticity rests on the
+desktop installation it came with; the archives aren't signed separately.
+
+### Manual selection (advanced, 1.1.0)
+
+With `remote_cleanup.allow_manual_selection: true`, the desktop's **Advanced Manual Cleanup** switch lets you tick
+individual review items (for example recent rotated logs) one by one. High-risk items need a warning and a separate
+typed confirmation. The desktop sends only candidate ids; the helper checks them against its own scan and
+configuration and re-verifies each file before deleting it. Deleted files can't be recovered on the server.
+
+### Safely rotate and clean logs (advanced, 1.2.0)
+
+With `remote_cleanup.allow_log_rotation: true`, the desktop's Agent Cleanup offers **Safely rotate and clean logs** for
+logs that running services keep open: journald is rotated and vacuumed within its limits, nginx reopens its logs after
+they are renamed (the old file is compressed once nginx has closed it), and inactive PostgreSQL logging-collector
+files are compressed or deleted after their retention. No service is stopped or restarted, and an open log is never
+deleted or truncated. The desktop shows the exact actions, risks, an estimate and the disk usage first, and the
+result with the space actually reclaimed.
+
+It is off by default, also after an upgrade. To turn it on (the helper must be installed with
+`--enable-remote-cleanup`; journald also needs `journal` in `remote_cleanup.allowed_categories`):
+
+```sh
+sudo tidywipe config set remote_cleanup.allow_log_rotation=true
+```
+
+`config set` backs up the file, regenerates the helper's sandbox so it may write in the approved service log
+directories, restarts the agent and checks its health (rolling back on failure). The desktop's Agent settings tab does
+the same (**Allow safe log rotation**). Agents built before 1.2.0 (including the 1.1.0 test builds) don't have this
+feature; update the agent first.
 
 ## 8. Monitoring
 
@@ -367,7 +416,7 @@ More cases: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## 14. Building from source
 
-Requirements: Linux, Go 1.25 or newer, and optionally `make`. No C compiler is needed.
+Requirements: Linux, Go 1.25 or newer (release builds: Go 1.27.5 or newer, enforced by `packaging/build-release.sh`), and optionally `make`. No C compiler is needed.
 
 ```sh
 git clone https://github.com/hosseinSh1379/tiywipe-server-agent.git

@@ -1,6 +1,10 @@
 [Unit]
 Description=TidyWipe cleanup helper (predefined scan and cleanup operations requested through the local API)
 ConditionPathExists=/etc/tidywipe-agent/config.yaml
+# One start per request: systemd's default (5 starts in 10 s) is hit by a desktop that scans and cleans in quick
+# succession, after which queued requests were never picked up. Still bounded, so a helper that keeps failing stops.
+StartLimitIntervalSec=60
+StartLimitBurst=60
 
 [Service]
 Type=oneshot

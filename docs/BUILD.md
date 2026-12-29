@@ -1,6 +1,6 @@
 # Build from source
 
-Requirements: Go 1.25 or newer, and Linux (the agent uses Linux system calls). No C compiler is needed.
+Requirements: Go 1.25 or newer (release builds: Go 1.27.5 or newer, enforced by `packaging/build-release.sh`), and Linux (the agent uses Linux system calls). No C compiler is needed.
 
 ```sh
 git clone https://github.com/hosseinSh1379/tiywipe-server-agent.git && cd tiywipe-server-agent

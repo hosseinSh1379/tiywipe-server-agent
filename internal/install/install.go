@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/hosseinSh1379/tiywipe-server-agent/internal/config"
 	"github.com/hosseinSh1379/tiywipe-server-agent/internal/helper"
@@ -42,9 +44,15 @@ type Options struct {
 	// EnableRemoteCleanup installs the privileged helper for scans and cleanups requested through the local API (still needs
 	// remote_cleanup.enabled and remote_cleanup.allowed_categories in the configuration).
 	EnableRemoteCleanup bool
-	DryRun              bool // only report what would be done
-	Groups              []string
-	Exe                 string // binary to install (default: the running executable)
+	// EnableLocalAPI writes the default configuration with local_api.enabled: true (loopback only, mutual TLS; a
+	// desktop still has to be paired by root). An existing configuration is never changed.
+	EnableLocalAPI bool
+	// EnableLocalAPIInConfig sets local_api.enabled: true in an EXISTING configuration (update, repair), changing only
+	// that value; the previous file is kept next to it. Without a configuration it behaves like EnableLocalAPI.
+	EnableLocalAPIInConfig bool
+	DryRun                 bool // only report what would be done
+	Groups                 []string
+	Exe                    string // binary to install (default: the running executable)
 	// Run executes system commands (useradd, systemctl). Replaceable in tests; only used when Root is "/".
 	Run func(name string, args ...string) error
 }
@@ -205,6 +213,15 @@ func writablePaths(cfg *config.Config, cats []string, fixed ...string) []string 
 // delete other users' files) is dropped. CAP_LEASE stays: the scan uses a lease to see whether a file is open.
 func HelperUnits(cfg *config.Config) (service, path string) {
 	paths := writablePaths(cfg, cfg.RemoteCleanup.AllowedCategories, "/var/lib/tidywipe-agent", helper.DefaultBase)
+	if cfg.RemoteCleanup.AllowLogRotation && cfg.Cleanup.ServiceLogs.Enabled {
+		// "Safely rotate and clean logs": renaming and compressing inside the approved service log directories only.
+		// No capability is added: nginx's master runs as root like the helper, and PostgreSQL is never signalled.
+		for _, d := range append(slices.Clone(cfg.Cleanup.ServiceLogs.NginxDirectories), cfg.Cleanup.ServiceLogs.PostgresqlDirectories...) {
+			if !slices.Contains(paths, "-"+d) {
+				paths = append(paths, "-"+d)
+			}
+		}
+	}
 	caps := "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_LEASE"
 	if len(cfg.RemoteCleanup.AllowedCategories) == 0 {
 		caps = "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_LEASE"
@@ -212,6 +229,10 @@ func HelperUnits(cfg *config.Config) (service, path string) {
 	service = `[Unit]
 Description=TidyWipe cleanup helper (predefined scan and cleanup operations requested through the local API)
 ConditionPathExists=` + ConfigDir + `/config.yaml
+# One start per request: systemd's default (5 starts in 10 s) is hit by a desktop that scans and cleans in quick
+# succession, after which queued requests were never picked up. Still bounded, so a helper that keeps failing stops.
+StartLimitIntervalSec=60
+StartLimitBurst=60
 
 [Service]
 Type=oneshot
@@ -252,6 +273,33 @@ WantedBy=paths.target
 	return service, path
 }
 
+// HelperSandboxCurrent reports whether the installed helper unit at root+UnitDir is the one this configuration
+// produces. The helper refuses to run when it isn't: its writable scopes would not match remote_cleanup (deletions
+// would fail with "read-only file system", or a removed category would stay writable).
+func HelperSandboxCurrent(root string, cfg *config.Config) (bool, error) {
+	if root == "" {
+		root = "/"
+	}
+	got, err := os.ReadFile(filepath.Join(root, UnitDir, HelperService))
+	if err != nil {
+		return false, err
+	}
+	want, _ := HelperUnits(cfg)
+	return string(got) == want, nil
+}
+
+// localAPIDisabledLine is the one line of the default configuration that --enable-local-api changes.
+const localAPIDisabledLine = "local_api:                          # optional HTTPS API for your TidyWipe desktop (no outbound connections, ever)\n  enabled: false "
+
+// withLocalAPIEnabled returns the default configuration with local_api.enabled: true. It refuses a template that
+// doesn't contain the expected line exactly once, so a changed template can never be edited in the wrong place.
+func withLocalAPIEnabled(template string) (string, error) {
+	if strings.Count(template, localAPIDisabledLine) != 1 {
+		return "", errors.New("internal error: the default configuration has no unique local_api.enabled line")
+	}
+	return strings.Replace(template, localAPIDisabledLine, strings.Replace(localAPIDisabledLine, "enabled: false", "enabled: true ", 1), 1), nil
+}
+
 // Install performs (or with DryRun, plans) the installation.
 func Install(o Options) (*Plan, error) {
 	if o.Root == "" {
@@ -264,6 +312,40 @@ func Install(o Options) (*Plan, error) {
 		o.Run = run
 	}
 	p := &Plan{}
+	// An installed helper is always rewritten, even without --enable-remote-cleanup: its sandbox (the writable
+	// scopes) is derived from the configuration, and a reinstall or update is how a changed remote_cleanup section is
+	// applied. Without this, a repair kept a sandbox generated for an older configuration.
+	if !o.EnableRemoteCleanup {
+		if _, err := os.Lstat(o.path(UnitDir + "/" + HelperService)); err == nil {
+			o.EnableRemoteCleanup = true
+			p.add("the remote cleanup helper is installed: its units are regenerated from the current configuration")
+		}
+	}
+	// The configuration change is prepared and checked before anything is installed, so a refusal changes nothing.
+	cfgPath := o.path(ConfigDir + "/config.yaml")
+	var cfgEdit []byte
+	var cfgInfo os.FileInfo
+	if o.EnableLocalAPIInConfig {
+		if fi, err := os.Lstat(cfgPath); err == nil {
+			if !fi.Mode().IsRegular() {
+				return p, fmt.Errorf("--enable-local-api-in-config: %s isn't a regular file; nothing was changed", cfgPath)
+			}
+			data, err := os.ReadFile(cfgPath)
+			if err != nil {
+				return p, err
+			}
+			out, changed, err := EnableLocalAPIInConfig(data)
+			if err != nil {
+				return p, fmt.Errorf("--enable-local-api-in-config: %w; nothing was changed", err)
+			}
+			if changed {
+				cfgEdit, cfgInfo = out, fi
+			}
+		} else {
+			o.EnableLocalAPI = true // no configuration yet: the new one is written with the local API on
+		}
+	}
+
 	if o.real() {
 		if _, err := user.Lookup(ServiceUser); err != nil {
 			p.add("create system user %s (no login shell, no home directory)", ServiceUser)
@@ -300,13 +382,35 @@ func Install(o Options) (*Plan, error) {
 		}
 	}
 
-	cfgPath := o.path(ConfigDir + "/config.yaml")
-	if _, err := os.Lstat(cfgPath); err == nil {
-		p.add("keep existing configuration %s", cfgPath)
-	} else {
-		p.add("write default configuration %s (0640, monitoring and scan only)", cfgPath)
+	if _, err := os.Lstat(cfgPath); err == nil && cfgEdit != nil {
+		backup := cfgPath + ".bak-" + time.Now().UTC().Format("20060102T150405Z")
+		p.add("set local_api.enabled: true in %s (only that value changes; the previous file is kept as %s)", cfgPath, backup)
 		if !o.DryRun {
-			if err := writeFile(cfgPath, []byte(ConfigTemplate), 0o640); err != nil {
+			if err := replaceConfig(cfgPath, backup, cfgEdit, cfgInfo); err != nil {
+				return p, err
+			}
+		}
+	} else if err == nil && o.EnableLocalAPIInConfig {
+		p.add("keep existing configuration %s (local_api.enabled is already true)", cfgPath)
+	} else if err == nil {
+		if o.EnableLocalAPI {
+			p.add("keep existing configuration %s (local_api.enabled is left as it is)", cfgPath)
+		} else {
+			p.add("keep existing configuration %s", cfgPath)
+		}
+	} else {
+		template := ConfigTemplate
+		if o.EnableLocalAPI {
+			var err error
+			if template, err = withLocalAPIEnabled(ConfigTemplate); err != nil {
+				return p, err
+			}
+			p.add("write default configuration %s (0640, monitoring and scan only; local API enabled on loopback)", cfgPath)
+		} else {
+			p.add("write default configuration %s (0640, monitoring and scan only)", cfgPath)
+		}
+		if !o.DryRun {
+			if err := writeFile(cfgPath, []byte(template), 0o640); err != nil {
 				return p, err
 			}
 			if o.real() {
@@ -497,6 +601,62 @@ func Uninstall(o Options, purge bool) (*Plan, error) {
 		p.add("kept %s and %s (use --purge to remove them)", o.path(ConfigDir), o.path(config.DefaultStateDir))
 	}
 	return p, nil
+}
+
+// replaceConfig keeps the current configuration as backup (same mode and owner), then atomically replaces it with data
+// (same mode and owner). It refuses when the file changed since it was read.
+func replaceConfig(path, backup string, data []byte, read os.FileInfo) error {
+	now, err := os.Lstat(path)
+	if err != nil || !os.SameFile(now, read) || now.ModTime() != read.ModTime() || now.Size() != read.Size() {
+		return fmt.Errorf("%s changed while the installer was running; nothing was changed, run it again", path)
+	}
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	mode := read.Mode().Perm()
+	uid, gid := -1, -1
+	if st, ok := read.Sys().(*syscall.Stat_t); ok {
+		uid, gid = int(st.Uid), int(st.Gid)
+	}
+	f, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return fmt.Errorf("backup of the configuration: %w", err)
+	}
+	if _, err := f.Write(old); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if uid >= 0 {
+		_ = os.Lchown(backup, uid, gid)
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tidywipe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if uid >= 0 {
+		if err := tmp.Chown(uid, gid); err != nil && os.Geteuid() == 0 {
+			tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func run(name string, args ...string) error {

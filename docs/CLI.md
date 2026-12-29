@@ -52,6 +52,32 @@ Deletion needs root. See the README's section "Cleanup preview and confirmation"
 |---|---|
 | `config validate` | checks the configuration file; lists every problem |
 | `config show` | prints the effective configuration, including defaults and ignored legacy keys |
+| `config get` | lists the settings `config set` can change, with their current values; `--json` adds the file's SHA-256, the installed helper and timer units and the backups. Needs read access to the file |
+| `config set [--expect-sha256 HEX] [--dry-run] KEY=VALUE...` | root: changes only the given settings (see below) |
+| `config restore --backup NAME [--expect-sha256 HEX]` | root: replaces the configuration with one of its backups, through the same steps |
+| `config backups` | lists `config.yaml.bak-<time>` backups, newest first |
+
+`config set` and `config restore` always work on `/etc/tidywipe-agent/config.yaml` and never through the local API:
+they need root (the TidyWipe desktop runs them with `sudo` over its SSH connection). Each change:
+
+1. takes an exclusive lock (`busy` if another change is running) and refuses a configuration directory or file that
+   is a symbolic link, not owned by root, writable by others or hard-linked;
+2. refuses if `--expect-sha256` is given and the file changed since it was read (`conflict`);
+3. changes only the text of the selected values (comments, order, formatting, unknown legacy keys and every other
+   setting stay as they are; a missing key is added under its section), and checks that the decoded result differs
+   from the current configuration in exactly those values. A file that doesn't parse is never rewritten;
+4. validates the result (`invalid_result` with the list of problems; nothing written);
+5. keeps the previous file as `config.yaml.bak-<UTC time>` (same mode and owner) and writes the new one atomically
+   (temporary file, fsync, rename) with the same mode and owner;
+6. regenerates the installed helper and automatic-cleanup units when their sandbox depends on a changed setting (never
+   installs them), restarts a running agent and requires it to stay active;
+7. restores the previous configuration and units automatically if anything after the write fails (`restart_failed`,
+   `rolled_back: true`), or says how to restore it by hand if even that fails (`rollback_failed`).
+
+Values: booleans `true`/`false`, numbers in decimal, lists as a JSON array
+(`'remote_cleanup.allowed_categories=["logs","journal"]'`). Not changeable this way: `agent.state_dir`,
+`local_api.listen`, `local_api.clients_file`, `local_api.allow_non_loopback` (shown read-only by `config get`).
+With `--json`, refusals are printed on stdout as `{"ok":false,"code":"...","message":"..."}`.
 
 ## Service management
 

@@ -64,7 +64,17 @@ type RemoteCleanup struct {
 	Enabled           bool     `yaml:"enabled" json:"enabled"`
 	AllowedCategories []string `yaml:"allowed_categories" json:"allowed_categories"`
 	MaxScanAgeMinutes int      `yaml:"max_scan_age_minutes" json:"max_scan_age_minutes"`
-	LegacyPoll        *int     `yaml:"poll_interval_seconds,omitempty" json:"-"`
+	// AllowManualSelection lets a paired desktop also delete individual REVIEW_REQUIRED files of a stored scan that
+	// its user selected one by one (advanced manual cleanup). Off by default. The desktop still sends only candidate
+	// ids from that scan, never a path; each file is verified again like a SAFE_TO_CLEAN one, and the request needs
+	// confirm_review (and confirm_high_risk for security records).
+	AllowManualSelection bool `yaml:"allow_manual_selection" json:"allow_manual_selection"`
+	// AllowLogRotation lets a paired desktop run "Safely rotate and clean logs": journald rotation and vacuum (needs
+	// the journal category in allowed_categories), nginx log rotation with a reopen signal and compression of the
+	// rotated file, and removal or compression of inactive PostgreSQL logging-collector files, all inside
+	// cleanup.service_logs. Off by default. A request carries only the id of a preview the helper stored itself.
+	AllowLogRotation bool `yaml:"allow_log_rotation" json:"allow_log_rotation"`
+	LegacyPoll       *int `yaml:"poll_interval_seconds,omitempty" json:"-"`
 }
 
 // LocalAPI is the optional HTTPS API for the owner's TidyWipe desktop. Mutual TLS with pinned certificates; loopback
@@ -110,6 +120,20 @@ type Cleanup struct {
 	Diagnostics       DirCategory `yaml:"diagnostics" json:"diagnostics"`
 	ApplicationCaches DirCategory `yaml:"application_caches" json:"application_caches"`
 	DockerLogs        DockerLogs  `yaml:"docker_logs" json:"docker_logs"`
+	ServiceLogs       ServiceLogs `yaml:"service_logs" json:"service_logs"`
+}
+
+// ServiceLogs: logs that a running service keeps open. They are never deleted or truncated while open; they are
+// rotated with the service's own mechanism (remote_cleanup.allow_log_rotation). The directories are approved scopes
+// like the logs category's: a log outside them is reported and left alone.
+type ServiceLogs struct {
+	Enabled               bool     `yaml:"enabled" json:"enabled"`
+	NginxDirectories      []string `yaml:"nginx_directories" json:"nginx_directories"`
+	PostgresqlDirectories []string `yaml:"postgresql_directories" json:"postgresql_directories"`
+	// RetentionDays: inactive PostgreSQL logs at least this old may be deleted; younger ones only compressed.
+	RetentionDays int `yaml:"retention_days" json:"retention_days"`
+	// MinRotateMB: an active nginx log is rotated only from this size.
+	MinRotateMB int `yaml:"min_rotate_mb" json:"min_rotate_mb"`
 }
 
 // DirCategory is a file-based category limited to explicit directories (its approved scopes).
@@ -169,6 +193,8 @@ func Defaults() *Config {
 			Diagnostics:       DirCategory{Enabled: true, Directories: []string{"/var/crash", "/var/lib/systemd/coredump"}, RetentionDays: 30},
 			ApplicationCaches: DirCategory{Enabled: false, Directories: []string{}, MinimumAgeDays: 14},
 			DockerLogs:        DockerLogs{Enabled: true, Root: "/var/lib/docker/containers", WarnSizeMB: 100},
+			ServiceLogs: ServiceLogs{Enabled: true, NginxDirectories: []string{"/var/log/nginx"},
+				PostgresqlDirectories: []string{"/var/lib/pgsql/data/log"}, RetentionDays: 30, MinRotateMB: 50},
 		},
 		Analysis:      Analysis{MaxScanEntries: 200000, MaxDepth: 8, LargeFileMB: 500, LargeFileScopes: []string{"/var/log", "/tmp", "/var/tmp"}},
 		RemoteCleanup: RemoteCleanup{Enabled: false, AllowedCategories: []string{}, MaxScanAgeMinutes: 30},
@@ -207,16 +233,26 @@ func Load(path string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
-	if len(data) > 1<<20 {
-		return nil, fmt.Errorf("%s: configuration file is larger than 1 MiB", path)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) { // an empty file means "all defaults"
+	c, err = Parse(data)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	c.Path = path
 	return c, c.Validate()
+}
+
+// Parse decodes a configuration file's contents over the defaults, without validating it. Unknown keys are errors.
+func Parse(data []byte) (*Config, error) {
+	c := Defaults()
+	if len(data) > 1<<20 {
+		return nil, errors.New("configuration file is larger than 1 MiB")
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) { // an empty file means "all defaults"
+		return nil, err
+	}
+	return c, nil
 }
 
 // ValidationError lists every problem found, not just the first.
@@ -322,6 +358,21 @@ func (c *Config) Validate() error {
 		add("cleanup.docker_logs.root must be a clean absolute path")
 	}
 	rng("cleanup.docker_logs.warn_size_mb", cl.DockerLogs.WarnSizeMB, 1, 1<<20)
+	for name, dirs := range map[string][]string{"nginx_directories": cl.ServiceLogs.NginxDirectories, "postgresql_directories": cl.ServiceLogs.PostgresqlDirectories} {
+		for _, dir := range dirs {
+			if err := ValidateScope(dir); err != nil {
+				add("cleanup.service_logs.%s: %v", name, err)
+			}
+		}
+		if len(dirs) > 20 {
+			add("cleanup.service_logs.%s lists more than 20 directories", name)
+		}
+	}
+	rng("cleanup.service_logs.retention_days", cl.ServiceLogs.RetentionDays, 1, 3650)
+	rng("cleanup.service_logs.min_rotate_mb", cl.ServiceLogs.MinRotateMB, 1, 1<<20)
+	if c.RemoteCleanup.AllowLogRotation && !cl.ServiceLogs.Enabled && !slices.Contains(c.RemoteCleanup.AllowedCategories, "journal") {
+		add("remote_cleanup.allow_log_rotation is true but cleanup.service_logs is disabled and journal isn't in remote_cleanup.allowed_categories")
+	}
 	for _, cat := range cl.AutomaticCategories {
 		if !contains(CleanableCategories, cat) {
 			add("cleanup.automatic_categories: %q is not a cleanable category (%s)", cat, strings.Join(CleanableCategories, ", "))

@@ -53,11 +53,12 @@ type Server struct {
 	// Run executes read-only system tools (log analysis, update check); replaceable in tests.
 	Run cleanup.Runner
 
-	identity tls.Certificate
-	heavy    chan struct{} // one expensive read-only analysis at a time
-	jobMu    sync.Mutex
-	jobs     map[string]time.Time // jobs submitted by this process (only these can be queried or cancelled)
-	limiter  *limiter
+	identity  tls.Certificate
+	heavy     chan struct{} // one expensive read-only analysis at a time
+	jobMu     sync.Mutex
+	jobs      map[string]time.Time // jobs submitted by this process (only these can be queried or cancelled)
+	withdrawn map[string]bool      // jobs the helper never picked up, withdrawn from the spool (they can't run any more)
+	limiter   *limiter
 }
 
 // New loads (or creates) the server identity from the state directory.
@@ -68,7 +69,7 @@ func New(cfg *config.Config, store *state.Store, collector *monitor.Collector, h
 	}
 	return &Server{Cfg: cfg, Store: store, Collector: collector, Helper: h, Clients: &Clients{Path: cfg.LocalAPI.ClientsFile},
 		Log: log, Now: time.Now, Run: cleanup.RunCommand, identity: id, heavy: make(chan struct{}, 1),
-		jobs: map[string]time.Time{}, limiter: newLimiter(ratePerSecond, rateBurst)}, nil
+		jobs: map[string]time.Time{}, withdrawn: map[string]bool{}, limiter: newLimiter(ratePerSecond, rateBurst)}, nil
 }
 
 // ServerFingerprint is what the owner compares in the desktop when pairing.
@@ -150,6 +151,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/cleanup", s.cleanupInfo)
 	mux.HandleFunc("POST /v1/cleanup/scan", s.cleanupScan)
 	mux.HandleFunc("POST /v1/cleanup/run", s.cleanupRun)
+	mux.HandleFunc("POST /v1/cleanup/rotate-logs/preview", s.rotatePreview)
+	mux.HandleFunc("POST /v1/cleanup/rotate-logs", s.rotateLogs)
 	mux.HandleFunc("GET /v1/jobs/{id}", s.job)
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancelJob)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +274,18 @@ type cleanupState struct {
 	HelperInstalled   bool     `json:"helper_installed"`
 	AllowedCategories []string `json:"allowed_categories"`
 	MaxScanAgeMinutes int      `json:"max_scan_age_minutes"`
+	ManualSelection   bool     `json:"manual_selection"`
+	LogRotation       bool     `json:"log_rotation"`
 }
+
+// Confirmation words of a cleanup request. confirm is always required; the other two only for REVIEW_REQUIRED
+// items selected one by one (advanced manual cleanup).
+const (
+	confirmDelete   = "delete"
+	confirmReview   = "delete-reviewed"
+	confirmHighRisk = "delete-high-risk"
+	confirmRotate   = "rotate-logs"
+)
 
 func (s *Server) cleanupState() cleanupState {
 	rc := s.Cfg.RemoteCleanup
@@ -279,6 +293,8 @@ func (s *Server) cleanupState() cleanupState {
 	if st.Enabled {
 		st.HelperInstalled = s.Helper != nil && s.Helper.Installed()
 		st.AllowedCategories = slices.Clone(rc.AllowedCategories)
+		st.ManualSelection = rc.AllowManualSelection
+		st.LogRotation = rc.AllowLogRotation
 	}
 	return st
 }
@@ -310,15 +326,23 @@ func (s *Server) cleanupScan(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) cleanupRun(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ScanID     string   `json:"scan_id"`
-		Categories []string `json:"categories"`
-		Confirm    string   `json:"confirm"`
+		ScanID          string   `json:"scan_id"`
+		Categories      []string `json:"categories"`
+		Confirm         string   `json:"confirm"`
+		Items           []string `json:"items"`
+		ConfirmReview   string   `json:"confirm_review"`
+		ConfirmHighRisk string   `json:"confirm_high_risk"`
 	}
 	if !decode(w, r, &body) || !s.cleanupReady(w) {
 		return
 	}
-	if body.Confirm != "delete" {
+	if body.Confirm != confirmDelete || (body.ConfirmReview != "" && body.ConfirmReview != confirmReview) ||
+		(body.ConfirmHighRisk != "" && body.ConfirmHighRisk != confirmHighRisk) {
 		writeErr(w, http.StatusBadRequest, "confirmation_required")
+		return
+	}
+	if (body.ConfirmReview != "" || body.ConfirmHighRisk != "") && !s.Cfg.RemoteCleanup.AllowManualSelection {
+		writeErr(w, http.StatusForbidden, "manual_selection_disabled")
 		return
 	}
 	for _, c := range body.Categories {
@@ -327,7 +351,46 @@ func (s *Server) cleanupRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req := &helper.Request{Version: 1, JobID: helper.NewJobID(), Op: helper.OpCleanup, ScanID: body.ScanID, Categories: body.Categories}
+	req := &helper.Request{Version: 1, JobID: helper.NewJobID(), Op: helper.OpCleanup, ScanID: body.ScanID, Categories: body.Categories,
+		Items: body.Items, ConfirmReview: body.ConfirmReview == confirmReview, ConfirmHighRisk: body.ConfirmHighRisk == confirmHighRisk}
+	if err := req.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	s.submit(w, r, req)
+}
+
+// rotatePreview queues the read-only "which service logs can be rotated" check (remote_cleanup.allow_log_rotation).
+func (s *Server) rotatePreview(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decode(w, r, &body) || !s.cleanupReady(w) {
+		return
+	}
+	if !s.Cfg.RemoteCleanup.AllowLogRotation {
+		writeErr(w, http.StatusForbidden, "log_rotation_disabled")
+		return
+	}
+	s.submit(w, r, &helper.Request{Version: 1, JobID: helper.NewJobID(), Op: helper.OpRotatePreview})
+}
+
+// rotateLogs executes a stored rotation preview after the user's explicit confirmation.
+func (s *Server) rotateLogs(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PreviewID string `json:"preview_id"`
+		Confirm   string `json:"confirm"`
+	}
+	if !decode(w, r, &body) || !s.cleanupReady(w) {
+		return
+	}
+	if !s.Cfg.RemoteCleanup.AllowLogRotation {
+		writeErr(w, http.StatusForbidden, "log_rotation_disabled")
+		return
+	}
+	if body.Confirm != confirmRotate {
+		writeErr(w, http.StatusBadRequest, "confirmation_required")
+		return
+	}
+	req := &helper.Request{Version: 1, JobID: helper.NewJobID(), Op: helper.OpRotate, ScanID: body.PreviewID, ConfirmRotate: true}
 	if err := req.Validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request")
 		return
@@ -339,6 +402,9 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, req *helper.Requ
 	s.jobMu.Lock()
 	defer s.jobMu.Unlock()
 	for id := range s.jobs {
+		if s.withdrawn[id] {
+			continue
+		}
 		if res, _ := s.Helper.Result(id); res == nil && s.Now().Sub(s.jobs[id]) < time.Duration(s.Cfg.Cleanup.MaxDurationSeconds)*time.Second+30*time.Minute {
 			writeErr(w, http.StatusConflict, "job_running")
 			return
@@ -380,7 +446,36 @@ func (s *Server) job(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pr, _ := s.Helper.Progress(id)
+	if pr == nil && s.helperNeverStarted(id) {
+		writeJSON(w, http.StatusOK, map[string]any{"state": helper.StateFailed, "result": &helper.Response{JobID: id, State: helper.StateFailed,
+			Error: "the cleanup helper didn't start within " + helperStartTimeout.String() + ", so the request was withdrawn and nothing was changed; " +
+				"check: sudo systemctl status tidywipe-helper.path tidywipe-helper.service"}})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"state": "running", "progress": pr})
+}
+
+// helperStartTimeout is how long a queued request may wait for the helper to pick it up.
+var helperStartTimeout = 2 * time.Minute
+
+// helperNeverStarted withdraws a request the helper still hasn't taken after helperStartTimeout (systemd refused to
+// start it, for example) and reports whether the job is, or now is, withdrawn.
+func (s *Server) helperNeverStarted(id string) bool {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if s.withdrawn[id] {
+		return true
+	}
+	if s.Now().Sub(s.jobs[id]) < helperStartTimeout {
+		return false
+	}
+	ok, err := s.Helper.Withdraw(id)
+	if err != nil || !ok {
+		return false // taken by the helper in the meantime: its result will appear
+	}
+	s.withdrawn[id] = true
+	s.Log.Warn("the cleanup helper didn't pick up a request; withdrawn", "job", id)
+	return true
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
